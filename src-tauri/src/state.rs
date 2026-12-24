@@ -9,6 +9,8 @@ use crate::db::Db;
 use crate::diskio::{self, Mode, DRIVE};
 use crate::thumbs::ThumbService;
 
+/// Encoded timelines by filter, with the library generation they belong to.
+type TimelineCache = HashMap<String, (u64, Arc<Vec<u8>>)>;
 type Emitter = Box<dyn Fn(&str, Value) + Send + Sync>;
 
 #[derive(Serialize, Clone, Default)]
@@ -33,6 +35,8 @@ pub struct ExportStatus {
     pub done: usize,
     pub total: usize,
     pub failed: usize,
+    /// Stopped before every item was handled (cancelled, or the disk filled up).
+    pub cancelled: bool,
     pub current: String,
     pub dest: String,
     pub errors: Vec<String>,
@@ -44,10 +48,12 @@ pub struct AppState {
     pub thumbs: ThumbService,
     pub scan: Mutex<ScanStatus>,
     pub scan_cancel: AtomicBool,
+    /// The library folders changed while a scan was running: scan once more.
+    pub scan_again: AtomicBool,
     pub export: Mutex<ExportStatus>,
     pub export_cancel: AtomicBool,
     pub generation: AtomicU64,
-    pub timeline_cache: Mutex<HashMap<String, (u64, Arc<Vec<u8>>)>>,
+    pub timeline_cache: Mutex<TimelineCache>,
     emitter: RwLock<Option<Emitter>>,
     drive_reason: Mutex<String>,
 }
@@ -67,6 +73,7 @@ impl AppState {
             thumbs,
             scan: Mutex::new(ScanStatus::default()),
             scan_cancel: AtomicBool::new(false),
+            scan_again: AtomicBool::new(false),
             export: Mutex::new(ExportStatus::default()),
             export_cancel: AtomicBool::new(false),
             generation: AtomicU64::new(1),
@@ -163,6 +170,18 @@ impl AppState {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Stop background work before the app quits, giving a running export a
+    /// moment to remove the file it was in the middle of writing.
+    pub fn shut_down(&self) {
+        self.scan_again.store(false, Ordering::SeqCst);
+        self.scan_cancel.store(true, Ordering::SeqCst);
+        self.export_cancel.store(true, Ordering::SeqCst);
+        let t = std::time::Instant::now();
+        while self.export.lock().unwrap().running && t.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     pub fn update_scan(&self, f: impl FnOnce(&mut ScanStatus)) {

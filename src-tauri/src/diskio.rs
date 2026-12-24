@@ -294,16 +294,22 @@ fn resolve(p: &Path) -> PathBuf {
     }
 }
 
-/// Whether `path` is `root` or somewhere inside it. Case-insensitive where the
-/// file system usually is (macOS, Windows).
+/// Whether `path` is `root` or somewhere inside it. Compares names (ignoring
+/// case where the file system usually does) and then the folders themselves:
+/// one folder can have several real paths (`/System/Volumes/Data/Users/…` is
+/// `/Users/…` on macOS, a drive can be mounted twice), and this check is what
+/// keeps exports out of the originals.
 pub fn inside(path: &Path, root: &Path) -> bool {
     let (p, r) = (resolve(path), resolve(root));
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
+    let by_name = if cfg!(any(target_os = "macos", target_os = "windows")) {
         let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
         low(&p).starts_with(low(&r))
     } else {
-        p.starts_with(r)
-    }
+        p.starts_with(&r)
+    };
+    by_name
+        || same_file::Handle::from_path(&r)
+            .is_ok_and(|root| p.ancestors().any(|a| same_file::Handle::from_path(a).is_ok_and(|h| h == root)))
 }
 
 #[cfg(test)]
@@ -356,5 +362,17 @@ mod tests {
         assert!(inside(&dir, &dir));
         assert!(!inside(Path::new("/definitely/elsewhere"), &dir));
         assert!(!inside(&dir.parent().unwrap().join("other"), &dir));
+    }
+
+    /// The same folder under another real path must still count as inside.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn inside_through_a_firmlink() {
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let alias = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").unwrap());
+        if alias.is_dir() {
+            assert!(inside(&alias.join("not-created-yet"), &dir));
+            assert!(inside(&dir.join("not-created-yet"), &alias));
+        }
     }
 }

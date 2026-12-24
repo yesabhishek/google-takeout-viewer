@@ -51,6 +51,7 @@ export interface Header {
   day: number;
   first: number;
   last: number; // exclusive
+  newYear: boolean; // first day shown from its year
 }
 
 export interface Layout {
@@ -65,9 +66,9 @@ export interface Layout {
 }
 
 export const GAP = 4;
-export const HEADER_H = 52;
-const SEGMENT_GAP = 24;
-const BAND_GAP = 12;
+export const HEADER_H = 38;
+const SEGMENT_GAP = 28;
+const BAND_GAP = 22;
 
 function aspect(t: Timeline, i: number): number {
   const a = t.w[i] / Math.max(1, t.h[i]);
@@ -75,9 +76,9 @@ function aspect(t: Timeline, i: number): number {
 }
 
 /**
- * Google Photos-style layout: each day gets a header; days with only a few
- * items are packed side by side on one row band; larger days are laid out in
- * justified rows whose height stays close to `rowH`.
+ * Each day gets a header; days with only a few items are packed side by side on
+ * one row band; larger days are laid out in justified rows whose height stays
+ * close to `rowH`.
  */
 export function layout(t: Timeline, width: number, rowH: number, grouped = true): Layout {
   const n = t.n;
@@ -117,6 +118,9 @@ export function layout(t: Timeline, width: number, rowH: number, grouped = true)
     let natural = -GAP;
     for (let i = s; i < e; i++) natural += aspect(t, i) * rowH + GAP;
 
+    const yr = new Date(t.day[s] * 86400000).getUTCFullYear();
+    const newYear = yr !== lastYear;
+
     let segTop: number;
     if (grouped && natural <= width) {
       // fits on one line: pack next to the previous small day if possible
@@ -130,7 +134,7 @@ export function layout(t: Timeline, width: number, rowH: number, grouped = true)
         bandH = headH + rowH;
       }
       segTop = bandY;
-      headers.push({ x: sx, y: bandY, width: natural, day: t.day[s], first: s, last: e });
+      headers.push({ x: sx, y: bandY, width: natural, day: t.day[s], first: s, last: e, newYear });
       let cx = sx;
       for (let i = s; i < e; i++) {
         const w = aspect(t, i) * rowH;
@@ -144,7 +148,7 @@ export function layout(t: Timeline, width: number, rowH: number, grouped = true)
     } else {
       closeBand();
       segTop = cursorY;
-      if (grouped) headers.push({ x: 0, y: cursorY, width, day: t.day[s], first: s, last: e });
+      if (grouped) headers.push({ x: 0, y: cursorY, width, day: t.day[s], first: s, last: e, newYear });
       cursorY += headH;
       // justified rows
       let rs = s;
@@ -200,8 +204,7 @@ export function layout(t: Timeline, width: number, rowH: number, grouped = true)
       cursorY += BAND_GAP - GAP;
     }
 
-    const yr = new Date(t.day[s] * 86400000).getUTCFullYear();
-    if (yr !== lastYear) {
+    if (newYear) {
       years.push({ year: yr, y: segTop });
       lastYear = yr;
     }

@@ -1,137 +1,102 @@
 <script lang="ts">
-  import { mdiFolderSearchOutline, mdiShieldCheckOutline, mdiLightningBoltOutline, mdiMotionPlayOutline } from "@mdi/js";
+  import { FolderPlus } from "lucide";
   import Icon from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import { addFolder } from "../lib/actions";
   import { isTauri, isMac, openUrl, WEBSITE } from "../lib/api";
+
+  const computer = isMac ? "Mac" : "computer";
 </script>
 
 <div class="welcome">
-  <div class="hero">
-    <Logo size={84} />
-    <h1>Your Google Photos, at home on your {isMac ? "Mac" : "computer"}</h1>
+  <div class="inner">
+    <Logo size={92} />
+    <h1>Every photo you took out of Google, back in one place.</h1>
     <p class="lede">
-      Choose the folder where you unzipped your Google Takeout export, or the external drive that holds it. Takeout
-      Viewer reads it in place. Nothing is uploaded, and your files are never changed.
+      Choose the folder where you unzipped your Google Takeout, or the drive it is on. Takeout Viewer reads it where it
+      is and never changes a file.
     </p>
-    <button class="btn filled big" onclick={addFolder}>
-      <Icon path={mdiFolderSearchOutline} size={22} /> Choose Takeout folder
-    </button>
-    {#if isTauri}<div class="drop">or drop the folder anywhere on this window</div>{/if}
-  </div>
+    <div class="go">
+      <button class="btn solid big" onclick={addFolder}><Icon icon={FolderPlus} /> Choose Takeout folder</button>
+      {#if isTauri}<span class="muted">or drop it on this window</span>{/if}
+    </div>
 
-  <div class="tips">
-    <div class="tip">
-      <Icon path={mdiLightningBoltOutline} />
+    <dl>
       <div>
-        <b>Built for huge libraries</b>
-        <span>Hundreds of gigabytes are indexed once; thumbnails are cached so browsing stays instant, even with the drive unplugged.</span>
+        <dt>More than one zip?</dt>
+        <dd>Unzip every <b>takeout-*.zip</b> into the same folder. Split albums are joined for you.</dd>
       </div>
-    </div>
-    <div class="tip">
-      <Icon path={mdiMotionPlayOutline} />
       <div>
-        <b>Understands Takeout</b>
-        <span>Dates, people, albums and descriptions from the JSON sidecars. Live & motion photos, edits and duplicates are grouped.</span>
+        <dt>Old external drive?</dt>
+        <dd>It is read gently, and small previews are kept on this {computer} so you can browse with the drive unplugged.</dd>
       </div>
-    </div>
-    <div class="tip">
-      <Icon path={mdiShieldCheckOutline} />
       <div>
-        <b>Safe for old drives</b>
-        <span>Read-only, gently paced for external hard drives, and nothing leaves your {isMac ? "Mac" : "computer"}. Unzip all <code>takeout-*.zip</code> parts into one folder; split archives are merged.</span>
+        <dt>Private photos?</dt>
+        <dd>Nothing is uploaded. No account, no tracking, just this {computer}.</dd>
       </div>
-    </div>
-  </div>
+    </dl>
 
-  <button class="credit" onclick={() => openUrl(WEBSITE)}>Made by Abhishek Choudhury · abhishekchoudhury.com</button>
+    <button class="link" onclick={() => openUrl(WEBSITE)}>Made by Abhishek Choudhury</button>
+  </div>
 </div>
 
 <style>
   .welcome {
     height: 100%;
     overflow-y: auto;
-    display: flex;
-    flex-direction: column;
+    display: grid;
     align-items: center;
-    justify-content: center;
-    padding: 48px 32px;
-    gap: 56px;
+    padding: 24px clamp(24px, 9vw, 140px) 56px;
   }
-  .hero {
-    max-width: 620px;
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 16px;
+  .inner {
+    max-width: 820px;
   }
   h1 {
-    font-size: 32px;
-    font-weight: 400;
-    letter-spacing: -0.01em;
-    margin: 12px 0 0;
+    max-width: 700px;
+    margin: 26px 0 16px;
+    font-size: clamp(34px, 4.4vw, 52px);
+    line-height: 1.06;
+    font-weight: 660;
+    font-stretch: 118%;
+    letter-spacing: -0.035em;
+    text-wrap: balance;
   }
   .lede {
-    font-size: 16px;
+    max-width: 560px;
+    margin: 0 0 26px;
+    font-size: 17px;
+    line-height: 1.5;
     color: var(--text-2);
-    margin: 0 0 12px;
-    line-height: 1.55;
+    text-wrap: pretty;
+  }
+  .go {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
   }
   .big {
-    height: 48px;
-    padding: 0 28px;
+    height: 46px;
+    padding: 0 20px;
+    border-radius: 10px;
     font-size: 15px;
-    border-radius: 24px;
   }
-  .drop {
-    font-size: 13px;
-    color: var(--text-3);
-  }
-  .tips {
+  dl {
+    margin: 56px 0 30px;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 260px));
-    gap: 20px;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 22px 32px;
   }
-  .tip {
-    display: flex;
-    gap: 14px;
-    padding: 18px;
-    border-radius: 16px;
-    background: var(--surface);
-    border: 1px solid var(--outline-soft);
-    color: var(--primary);
+  dt {
+    font-weight: 640;
   }
-  .tip div {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    color: var(--text-2);
+  dd {
+    margin: 3px 0 0;
     font-size: 13px;
     line-height: 1.5;
+    color: var(--text-2);
   }
-  .tip b {
-    color: var(--text);
-    font-weight: 500;
-    font-size: 14px;
-  }
-  .credit {
-    font-size: 12px;
-    color: var(--text-3);
-    margin-top: -24px;
-  }
-  .credit:hover {
-    color: var(--primary);
-  }
-  code {
-    font-size: 12px;
-    background: var(--surface-2);
-    padding: 1px 4px;
-    border-radius: 4px;
-  }
-  @media (max-width: 900px) {
-    .tips {
-      grid-template-columns: 1fr;
-    }
+  dd b {
+    font-weight: 600;
   }
 </style>

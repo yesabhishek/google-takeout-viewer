@@ -128,13 +128,15 @@ pub fn writable_types() -> Vec<String> {
 }
 
 /// Convert `src_path` to `uti`, optionally scaling the long edge to `max_px`.
-/// Full-size conversions keep all metadata (EXIF, GPS, orientation).
-pub fn convert(src_path: &Path, dest_path: &Path, uti: &str, quality: f64, max_px: Option<u32>) -> Result<(), String> {
+/// Full-size conversions keep all metadata (EXIF, GPS, orientation). Returns
+/// the encoded file: given a path, ImageIO leaves its own hidden temporary
+/// file behind when it fails, and hides why a write failed.
+pub fn convert(src_path: &Path, uti: &str, quality: f64, max_px: Option<u32>) -> Result<Vec<u8>, String> {
     autoreleasepool(|_| unsafe {
         let src = open_source(src_path).ok_or("could not read image")?;
-        let url = CFURL::from_file_path(dest_path).ok_or("bad destination path")?;
+        let data = CFMutableData::new(None, 0).ok_or("out of memory")?;
         let ty = CFString::from_str(uti);
-        let dest = CGImageDestination::with_url(&url, &ty, 1, None).ok_or("format not supported")?;
+        let dest = CGImageDestination::with_data(&data, &ty, 1, None).ok_or("format not supported")?;
         let q = CFNumber::new_f64(quality);
         let idx = src.primary_image_index();
         match max_px {
@@ -154,9 +156,9 @@ pub fn convert(src_path: &Path, dest_path: &Path, uti: &str, quality: f64, max_p
             }
         }
         if dest.finalize() {
-            Ok(())
+            Ok(data.to_vec())
         } else {
-            Err("could not write image".into())
+            Err("could not convert image".into())
         }
     })
 }

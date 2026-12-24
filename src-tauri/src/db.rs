@@ -68,11 +68,14 @@ CREATE TABLE IF NOT EXISTS items (
   original_id INTEGER,              -- for edited versions: the original
   fav INTEGER NOT NULL DEFAULT 0,
   archived INTEGER NOT NULL DEFAULT 0,
-  trashed INTEGER NOT NULL DEFAULT 0
+  trashed INTEGER NOT NULL DEFAULT 0,
+  deep INTEGER                      -- deeper checksum, for files that look like duplicates
 );
 CREATE INDEX IF NOT EXISTS idx_items_vis ON items(hidden, taken_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_items_fp ON items(fp);
 CREATE INDEX IF NOT EXISTS idx_items_dir ON items(dir_key);
+CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_id);
+CREATE INDEX IF NOT EXISTS idx_items_canonical ON items(canonical_id) WHERE canonical_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS people (
   id INTEGER PRIMARY KEY,
@@ -97,12 +100,21 @@ CREATE TABLE IF NOT EXISTS album_items (
   item_id INTEGER NOT NULL,
   PRIMARY KEY (album_id, item_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_album_items_item ON album_items(item_id);
 
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
 "#;
+
+/// Bring an index made by an older version up to date.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    if !conn.column_exists(None, "items", "deep")? {
+        conn.execute_batch("ALTER TABLE items ADD COLUMN deep INTEGER")?;
+    }
+    Ok(())
+}
 
 fn tune(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -118,8 +130,8 @@ fn tune(conn: &Connection) -> rusqlite::Result<()> {
 
 impl Db {
     /// Open the index. A damaged index file (power loss, full disk) is moved
-    /// aside and rebuilt by the next scan; it only ever holds data derived
-    /// from your Takeout, never the photos themselves.
+    /// aside and rebuilt by the next scan. It never holds the photos
+    /// themselves; favorites set in the app are the only thing not in Takeout.
     pub fn open(path: &Path) -> DbResult<Db> {
         match Db::open_once(path) {
             Err(e) if is_corrupt(&e) && path.exists() => {
@@ -140,6 +152,7 @@ impl Db {
         let writer = Connection::open(path).map_err(err)?;
         tune(&writer).map_err(err)?;
         writer.execute_batch(SCHEMA).map_err(err)?;
+        migrate(&writer).map_err(err)?;
         let mut readers = Vec::new();
         for _ in 0..4 {
             let r = Connection::open_with_flags(

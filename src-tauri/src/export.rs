@@ -2,18 +2,21 @@
 //! JPEG / PNG / TIFF / HEIC / WebP, optionally resized, with capture dates
 //! written to the file times.
 //!
-//! Safety rules: originals are only read. Every output gets a name nobody else
-//! has (`create_new`, so an existing file is never overwritten), is written to
-//! a `.partial` file, checked, flushed to disk and only then renamed into
-//! place. Exporting into a Takeout folder is refused.
+//! Safety rules: originals are only read. Every output is written to a
+//! `.partial` file, flushed, read back and checked, and only then given its
+//! final name. Taking that name is atomic and never replaces a file that is
+//! already there, whoever made it. Exporting into a Takeout folder is refused.
 
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::{File, FileTimes, OpenOptions};
+use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::diskio::{self, Prio, DRIVE};
 use crate::state::AppState;
@@ -103,138 +106,211 @@ fn file_name(stem: &str, ext: &str, n: u32) -> String {
     }
 }
 
-/// Claim a free file name in `dest` ("name (2).jpg" if taken) by creating it
-/// empty. `create_new` is atomic, so a file that already exists, whoever made
-/// it, is never overwritten.
-fn reserve(dest: &Path, stem: &str, ext: &str) -> std::io::Result<PathBuf> {
-    for n in 1..100_000 {
-        let p = dest.join(file_name(stem, ext, n));
+/// Create an empty temporary file in `dir` under a name nobody else has.
+pub fn scratch(dir: &Path) -> std::io::Result<PathBuf> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let p = dir.join(format!("takeout-viewer-{}-{n}.partial", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(_) => return Ok(p),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::new(ErrorKind::AlreadyExists, "too many files with this name"))
 }
 
-/// Write one output: into `<name>.partial`, flushed to disk, then renamed over
-/// the empty file `reserve` made. On failure both are removed (they are ours),
-/// so a cancelled or failed export never leaves half-written files behind.
-fn write_reserved(out: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    let name = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut tmp = None;
-    for n in 0..100 {
-        let p = out.with_file_name(if n == 0 { format!("{name}.partial") } else { format!("{name}.{n}.partial") });
-        match OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(_) => {
-                tmp = Some(p);
-                break;
+/// Give the finished file `tmp` its final name in `dest` ("name (2).jpg" if
+/// taken). A hard link fails when the name exists, so nothing is ever replaced
+/// and the name only ever points at a complete file. Drives without hard links
+/// (exFAT, many network shares) claim the name with an empty file instead and
+/// rename over that.
+fn publish(tmp: &Path, dest: &Path, stem: &str, ext: &str) -> std::io::Result<PathBuf> {
+    for n in 1..100_000 {
+        let p = dest.join(file_name(stem, ext, n));
+        match std::fs::hard_link(tmp, &p) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(tmp);
+                return Ok(p);
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                let _ = std::fs::remove_file(out);
-                return Err(e.to_string());
-            }
+            Err(_) => {}
+        }
+        if claim_and_rename(tmp, &p)? {
+            return Ok(p);
         }
     }
-    let Some(tmp) = tmp else {
-        let _ = std::fs::remove_file(out);
-        return Err("could not create a temporary file".into());
-    };
+    Err(Error::new(ErrorKind::AlreadyExists, "too many files with this name"))
+}
+
+/// Move `tmp` to `p` unless something is there already (then `false`).
+fn claim_and_rename(tmp: &Path, p: &Path) -> std::io::Result<bool> {
+    match OpenOptions::new().write(true).create_new(true).open(p) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let empty = || std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == 0);
+    // Only our own empty placeholder may be replaced or removed.
+    if !empty() {
+        return Ok(false);
+    }
+    std::fs::rename(tmp, p).map(|_| true).inspect_err(|_| {
+        if empty() {
+            let _ = std::fs::remove_file(p);
+        }
+    })
+}
+
+/// Write one output file. `write` fills a temporary file, which is dated and
+/// flushed to disk before it gets its final name; if anything goes wrong it is
+/// removed, so no half-written photo is ever left looking like a real one.
+fn write_new(
+    dest: &Path,
+    stem: &str,
+    ext: &str,
+    taken: Option<i64>,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let tmp = scratch(dest)?;
     let res = write(&tmp).and_then(|_| {
-        OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+        let f = OpenOptions::new().write(true).open(&tmp)?;
+        if let Some(ts) = taken {
+            set_times(&f, ts);
+        }
+        f.sync_all()?;
+        drop(f);
+        publish(&tmp, dest, stem, ext)
     });
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(out);
     }
     res
 }
 
-fn set_times(p: &Path, ts: i64) {
-    let t = filetime::FileTime::from_unix_time(ts, 0);
-    let _ = filetime::set_file_times(p, t, t);
+/// Best effort: some drives can't store dates before 1980.
+fn set_times(f: &File, ts: i64) {
+    let d = Duration::from_secs(ts.unsigned_abs());
+    let t = if ts >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) };
+    if let Some(t) = t {
+        let _ = f.set_times(FileTimes::new().set_accessed(t).set_modified(t));
+    }
 }
 
-/// Copy `src` from `offset` to the end into `dst`, and check every byte arrived.
-pub fn copy_verified(src: &Path, offset: u64, dst: &Path) -> std::io::Result<()> {
-    let mut f = File::open(src)?;
-    let expected = f.metadata()?.len().saturating_sub(offset);
-    f.seek(SeekFrom::Start(offset))?;
-    let mut out = OpenOptions::new().write(true).truncate(true).open(dst)?;
+/// Feed everything left in `f` to `each`, one block at a time.
+fn read_blocks(f: &mut File, mut each: impl FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<()> {
     let mut buf = vec![0u8; 1 << 20];
-    let mut copied = 0u64;
     loop {
-        let n = match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => each(&buf[..n])?,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
-        };
-        out.write_all(&buf[..n])?;
-        copied += n as u64;
+        }
     }
-    out.flush()?;
-    if copied != expected || out.metadata()?.len() != expected {
-        return Err(std::io::Error::other(format!("copy incomplete ({copied} of {expected} bytes)")));
+}
+
+/// Copy `src` from `offset` to the end into the existing file `dst`, then read
+/// the copy back and compare checksums, so a copy is only reported as good when
+/// every byte matches. `stop` is polled so a long video can be cancelled.
+pub fn copy_verified(src: &Path, offset: u64, dst: &Path, stop: &dyn Fn() -> bool) -> std::io::Result<()> {
+    let mut f = File::open(src)?;
+    let before = f.metadata()?;
+    let expected = before.len().saturating_sub(offset);
+    f.seek(SeekFrom::Start(offset))?;
+    let mut out = OpenOptions::new().write(true).truncate(true).open(dst)?;
+    let (mut copied, mut sum) = (0u64, Xxh3::new());
+    read_blocks(&mut f, |b| {
+        if stop() {
+            return Err(cancelled());
+        }
+        sum.update(b);
+        copied += b.len() as u64;
+        out.write_all(b)
+    })?;
+    out.sync_all()?;
+    drop(out);
+    let after = f.metadata()?;
+    if copied != expected || after.len() != before.len() || after.modified().ok() != before.modified().ok() {
+        return Err(Error::other(format!("copy incomplete ({copied} of {expected} bytes)")));
+    }
+    let mut check = Xxh3::new();
+    read_blocks(&mut File::open(dst)?, |b| {
+        if stop() {
+            return Err(cancelled());
+        }
+        check.update(b);
+        Ok(())
+    })?;
+    if check.digest() != sum.digest() {
+        return Err(Error::other("the copy doesn't match the original; the destination drive may be failing"));
     }
     Ok(())
 }
 
+const CANCELLED: &str = "export cancelled";
+
+fn cancelled() -> Error {
+    Error::other(CANCELLED)
+}
+
 /// A readable error, stopping the whole export when the destination is full.
-fn io_fail(state: &AppState, what: &str, e: std::io::Error) -> String {
-    if e.kind() == ErrorKind::StorageFull {
+fn io_fail(state: &AppState, what: &str, e: Error) -> String {
+    if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) {
         state.export_cancel.store(true, Ordering::SeqCst);
         return "The destination is full, so the export was stopped.".into();
+    }
+    if e.to_string() == CANCELLED {
+        return CANCELLED.into();
     }
     format!("{what}: {e}")
 }
 
-/// Copy a whole original (or the clip inside a motion photo) to a new file.
-fn export_copy(state: &AppState, src: &Path, offset: u64, dest: &Path, stem: &str, ext: &str, what: &str) -> Result<PathBuf, String> {
-    let out = reserve(dest, stem, ext).map_err(|e| io_fail(state, what, e))?;
-    let mut copy_err = None;
-    write_reserved(&out, |tmp| {
-        copy_verified(src, offset, tmp).map_err(|e| {
-            let msg = e.to_string();
-            copy_err = Some(e);
-            msg
-        })
-    })
-    .map_err(|e| match copy_err.take() {
-        Some(io) => io_fail(state, what, io),
-        None => format!("{what}: {e}"),
-    })?;
-    Ok(out)
+/// Convert, then make sure the result really opens as an image.
+fn convert_checked(src: &Path, dst: &Path, fmt: &Format, quality: f64, max_px: Option<u32>) -> std::io::Result<()> {
+    convert(src, dst, fmt, quality, max_px)?;
+    #[cfg(target_os = "macos")]
+    let size = crate::mac::image_props(dst).map(|(w, h, _)| (w, h));
+    #[cfg(not(target_os = "macos"))]
+    let size = image::ImageReader::open(dst)
+        .and_then(|r| r.with_guessed_format())
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    match size {
+        Some((w, h)) if w > 0 && h > 0 => Ok(()),
+        _ => Err(Error::other("the converted image can't be read back")),
+    }
 }
 
-fn convert(src: &Path, dst: &Path, fmt: &Format, quality: f64, max_px: Option<u32>) -> Result<(), String> {
+fn convert(src: &Path, dst: &Path, fmt: &Format, quality: f64, max_px: Option<u32>) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        crate::mac::convert(src, dst, fmt.uti, quality, max_px)
+        std::fs::write(dst, crate::mac::convert(src, fmt.uti, quality, max_px).map_err(Error::other)?)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let img = crate::thumbs::portable::decode(src).ok_or("could not decode image")?;
+        let img = crate::thumbs::portable::decode(src).ok_or_else(|| Error::other("could not decode image"))?;
         let img = match max_px {
             Some(px) if img.width().max(img.height()) > px => img.resize(px, px, image::imageops::FilterType::Lanczos3),
             _ => img,
         };
-        let mut out = std::io::BufWriter::new(File::create(dst).map_err(|e| e.to_string())?);
+        let mut out = std::io::BufWriter::new(File::create(dst)?);
         match fmt.id {
             "jpeg" => {
                 let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, (quality * 100.0) as u8);
-                image::DynamicImage::ImageRgb8(img.to_rgb8()).write_with_encoder(enc).map_err(|e| e.to_string())
+                image::DynamicImage::ImageRgb8(img.to_rgb8()).write_with_encoder(enc)
             }
-            "png" => img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string()),
-            "tiff" => img.write_to(&mut out, image::ImageFormat::Tiff).map_err(|e| e.to_string()),
-            "webp" => image::DynamicImage::ImageRgba8(img.to_rgba8())
-                .write_to(&mut out, image::ImageFormat::WebP)
-                .map_err(|e| e.to_string()),
-            _ => Err("format not supported".into()),
+            "png" => img.write_to(&mut out, image::ImageFormat::Png),
+            "tiff" => img.write_to(&mut out, image::ImageFormat::Tiff),
+            "webp" => image::DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut out, image::ImageFormat::WebP),
+            _ => return Err(Error::other("format not supported")),
         }
+        .map_err(|e| match e {
+            image::ImageError::IoError(io) => io,
+            e => Error::other(e.to_string()),
+        })?;
+        // Dropping a BufWriter hides write errors such as a full disk.
+        out.flush()
     }
 }
 
@@ -244,50 +320,43 @@ fn export_one(state: &AppState, it: &ExportItem, dest: &Path, o: &ExportOptions)
         return Err(format!("{}: the drive with this file isn't connected", it.name));
     }
     let src_ext = takeout::ext_of(&it.name);
-    let stem = takeout::stem_of(&it.name).to_string();
-    let keep_dates = o.keep_dates.unwrap_or(true);
+    let stem = takeout::stem_of(&it.name);
+    let taken = o.keep_dates.unwrap_or(true).then_some(it.taken);
     let fmt = FORMATS.iter().find(|f| f.id == o.format);
+    if fmt.is_none() && o.format != "original" {
+        return Err(format!("{}: unknown format {}", it.name, o.format));
+    }
+    let stop = || state.export_cancel.load(Ordering::SeqCst);
+    // Copy a whole original, or the clip inside a motion photo.
+    let copy = |src: &Path, offset: u64, ext: &str, what: &str| {
+        write_new(dest, stem, ext, taken, |tmp| copy_verified(src, offset, tmp, &stop))
+            .map(|_| ())
+            .map_err(|e| io_fail(state, what, e))
+    };
 
     if it.kind == 1 {
-        if !o.include_videos.unwrap_or(true) {
-            return Ok(());
-        }
-        let out = export_copy(state, &it.path, 0, dest, &stem, &src_ext, &it.name)?;
-        if keep_dates {
-            set_times(&out, it.taken);
-        }
-        return Ok(());
+        return if o.include_videos.unwrap_or(true) { copy(&it.path, 0, &src_ext, &it.name) } else { Ok(()) };
     }
 
     let same_format = fmt.is_none_or(|f| {
         f.ext == src_ext || (f.id == "jpeg" && matches!(src_ext.as_str(), "jpeg" | "jpe" | "jfif"))
             || (f.id == "tiff" && src_ext == "tiff")
     });
-    let out = match fmt {
+    match fmt {
         Some(f) if !(same_format && o.max_px.is_none()) => {
-            let out = reserve(dest, &stem, f.ext).map_err(|e| io_fail(state, &it.name, e))?;
-            write_reserved(&out, |tmp| convert(&it.path, tmp, f, o.quality.unwrap_or(0.92), o.max_px))
-                .map_err(|e| format!("{}: {e}", it.name))?;
-            out
+            let quality = o.quality.unwrap_or(0.92).clamp(0.0, 1.0);
+            write_new(dest, stem, f.ext, taken, |tmp| convert_checked(&it.path, tmp, f, quality, o.max_px))
+                .map_err(|e| io_fail(state, &it.name, e))?;
         }
-        _ => export_copy(state, &it.path, 0, dest, &stem, &src_ext, &it.name)?,
-    };
-    if keep_dates {
-        set_times(&out, it.taken);
+        _ => copy(&it.path, 0, &src_ext, &it.name)?,
     }
 
     if o.include_motion.unwrap_or(false) {
         if let Some((vpath, vname)) = &it.live_video {
-            let vout = export_copy(state, vpath, 0, dest, &stem, &takeout::ext_of(vname), vname)?;
-            if keep_dates {
-                set_times(&vout, it.taken);
-            }
+            copy(vpath, 0, &takeout::ext_of(vname), vname)?;
         } else if it.motion {
             if let Some(off) = crate::protocol::motion_offset(state, it.id, &it.path, it.motion_offset) {
-                let vout = export_copy(state, &it.path, off, dest, &stem, "mp4", &it.name)?;
-                if keep_dates {
-                    set_times(&vout, it.taken);
-                }
+                copy(&it.path, off, "mp4", &it.name)?;
             }
         }
     }
@@ -296,6 +365,9 @@ fn export_one(state: &AppState, it: &ExportItem, dest: &Path, o: &ExportOptions)
 
 /// Exports go next to your library, never into it.
 fn check_destination(state: &AppState, dest: &Path) -> Result<(), String> {
+    if !dest.is_absolute() || dest.components().any(|c| c == Component::ParentDir) {
+        return Err("Choose a folder to export to.".into());
+    }
     let sources: Vec<String> = state.db.read(|c| {
         let mut st = c.prepare("SELECT path FROM sources")?;
         let rows = st.query_map([], |r| r.get(0))?;
@@ -310,12 +382,26 @@ fn check_destination(state: &AppState, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Check the folder, create it, and check again now that it really exists.
+fn prepare_destination(state: &AppState, dest: &Path) -> Result<(), String> {
+    check_destination(state, dest)?;
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    check_destination(state, dest)
+}
+
 pub fn start(state: &Arc<AppState>, ids: Vec<i64>, dest: PathBuf, opts: ExportOptions) -> Result<(), String> {
-    if state.export.lock().unwrap().running {
-        return Err("An export is already running".into());
+    // Checked and set under one lock, so two exports can't start together.
+    {
+        let mut s = state.export.lock().unwrap();
+        if s.running {
+            return Err("An export is already running".into());
+        }
+        s.running = true;
     }
-    check_destination(state, &dest)?;
-    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    if let Err(e) = prepare_destination(state, &dest) {
+        state.update_export(|s| s.running = false);
+        return Err(e);
+    }
     state.export_cancel.store(false, Ordering::SeqCst);
     let total = ids.len();
     state.update_export(|s| {
@@ -328,36 +414,56 @@ pub fn start(state: &Arc<AppState>, ids: Vec<i64>, dest: PathBuf, opts: ExportOp
     });
     let st = state.clone();
     std::thread::spawn(move || {
-        let done = AtomicUsize::new(0);
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("export pool");
-        pool.install(|| {
-            ids.par_iter().for_each(|&id| {
-                if st.export_cancel.load(Ordering::SeqCst) {
-                    return;
-                }
-                let res = match load(&st, id) {
-                    Some(it) => export_one(&st, &it, &dest, &opts).map(|_| it.name),
-                    None => Err(format!("item {id} not found")),
-                };
-                let d = done.fetch_add(1, Ordering::SeqCst) + 1;
-                st.update_export(|s| {
-                    s.done = d;
-                    match res {
-                        Ok(name) => s.current = name,
-                        Err(e) => {
-                            s.failed += 1;
-                            if s.errors.len() < 50 {
-                                s.errors.push(e);
-                            }
-                        }
-                    }
-                });
-            });
+        // Whatever happens, the export must not stay "running" forever.
+        let ran = catch_unwind(AssertUnwindSafe(|| run(&st, &ids, &dest, &opts)));
+        #[cfg(unix)]
+        let _ = File::open(&dest).and_then(|d| d.sync_all()); // the new names, too
+        st.update_export(|s| {
+            s.running = false;
+            s.cancelled = s.done < s.total;
+            if ran.is_err() {
+                s.failed += 1;
+                s.errors.push("The export stopped unexpectedly.".into());
+            }
         });
-        st.update_export(|s| s.running = false);
         st.emit("export-done", serde_json::to_value(st.export.lock().unwrap().clone()).unwrap_or_default());
     });
     Ok(())
+}
+
+fn run(st: &AppState, ids: &[i64], dest: &Path, opts: &ExportOptions) {
+    let done = AtomicUsize::new(0);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("export pool");
+    pool.install(|| {
+        ids.par_iter().for_each(|&id| {
+            if st.export_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let res = match load(st, id) {
+                // A damaged photo can crash a decoder; that costs one item, not the export.
+                Some(it) => catch_unwind(AssertUnwindSafe(|| export_one(st, &it, dest, opts)))
+                    .unwrap_or_else(|_| Err(format!("{}: the file is damaged", it.name)))
+                    .map(|_| it.name),
+                None => Err(format!("item {id} not found")),
+            };
+            if res.as_ref().is_err_and(|e| e == CANCELLED) {
+                return;
+            }
+            let d = done.fetch_add(1, Ordering::SeqCst) + 1;
+            st.update_export(|s| {
+                s.done = s.done.max(d);
+                match res {
+                    Ok(name) => s.current = name,
+                    Err(e) => {
+                        s.failed += 1;
+                        if s.errors.len() < 500 {
+                            s.errors.push(e);
+                        }
+                    }
+                }
+            });
+        });
+    });
 }
 
 #[cfg(test)]
@@ -371,26 +477,51 @@ mod tests {
         d
     }
 
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
     #[test]
     fn never_overwrites() {
-        let d = tmpdir("reserve");
+        let d = tmpdir("publish");
         std::fs::write(d.join("a.jpg"), b"precious").unwrap();
-        assert_eq!(reserve(&d, "a", "jpg").unwrap(), d.join("a (2).jpg"));
-        assert_eq!(reserve(&d, "a", "jpg").unwrap(), d.join("a (3).jpg"));
+        for want in ["a (2).jpg", "a (3).jpg"] {
+            let out = write_new(&d, "a", "jpg", Some(1_600_000_000), |tmp| std::fs::write(tmp, b"new")).unwrap();
+            assert_eq!(out, d.join(want));
+            assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        }
         assert_eq!(std::fs::read(d.join("a.jpg")).unwrap(), b"precious");
+        assert_eq!(names(&d), ["a (2).jpg", "a (3).jpg", "a.jpg"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The path used on drives without hard links (exFAT, network shares).
+    #[test]
+    fn never_overwrites_without_hard_links() {
+        let d = tmpdir("claim");
+        std::fs::write(d.join("a.jpg"), b"precious").unwrap();
+        let tmp = scratch(&d).unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(!claim_and_rename(&tmp, &d.join("a.jpg")).unwrap());
+        assert_eq!(std::fs::read(d.join("a.jpg")).unwrap(), b"precious");
+        assert!(claim_and_rename(&tmp, &d.join("b.jpg")).unwrap());
+        assert_eq!(std::fs::read(d.join("b.jpg")).unwrap(), b"new");
+        assert_eq!(names(&d), ["a.jpg", "b.jpg"]);
         std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
     fn failed_write_leaves_nothing() {
         let d = tmpdir("partial");
-        let out = reserve(&d, "x", "jpg").unwrap();
-        let r = write_reserved(&out, |tmp| {
+        let r = write_new(&d, "x", "jpg", None, |tmp| {
             std::fs::write(tmp, b"half").unwrap();
-            Err("boom".into())
+            Err(Error::other("boom"))
         });
         assert!(r.is_err());
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        assert!(names(&d).is_empty());
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -400,10 +531,12 @@ mod tests {
         let src = d.join("src.bin");
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&src, &data).unwrap();
-        let out = reserve(&d, "copy", "bin").unwrap();
-        write_reserved(&out, |tmp| copy_verified(&src, 0, tmp).map_err(|e| e.to_string())).unwrap();
+        let out = write_new(&d, "copy", "bin", None, |tmp| copy_verified(&src, 0, tmp, &|| false)).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), data);
-        assert!(!d.join("copy.bin.partial").exists());
+        let clip = write_new(&d, "clip", "bin", None, |tmp| copy_verified(&src, 1000, tmp, &|| false)).unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), data[1000..]);
+        assert!(write_new(&d, "stop", "bin", None, |tmp| copy_verified(&src, 0, tmp, &|| true)).is_err());
+        assert_eq!(names(&d), ["clip.bin", "copy.bin", "src.bin"]);
         std::fs::remove_dir_all(&d).ok();
     }
 }

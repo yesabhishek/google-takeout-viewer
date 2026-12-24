@@ -41,7 +41,8 @@ fn boxes(buf: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
             1 => (16, be_u64(buf, pos + 8)? as usize),
             n => (8, n),
         };
-        if size < hdr || pos + size > buf.len() {
+        // `size` comes from the file and may be nonsense: no overflow, no panic.
+        if size < hdr || size > buf.len() - pos {
             return None;
         }
         let payload = &buf[pos + hdr..pos + size];
@@ -58,7 +59,7 @@ fn find<'a>(buf: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
 fn read_moov(f: &mut File, len: u64) -> Option<Vec<u8>> {
     let mut pos = 0u64;
     let mut hdr = [0u8; 16];
-    while pos + 8 <= len {
+    while pos.checked_add(8)? <= len {
         f.seek(SeekFrom::Start(pos)).ok()?;
         f.read_exact(&mut hdr[..8]).ok()?;
         let size32 = u32::from_be_bytes(hdr[0..4].try_into().ok()?) as u64;
@@ -76,14 +77,14 @@ fn read_moov(f: &mut File, len: u64) -> Option<Vec<u8>> {
         }
         if &typ == b"moov" {
             let body = size - hlen;
-            if body > 256 * 1024 * 1024 {
+            if body > 256 * 1024 * 1024 || size > len - pos {
                 return None;
             }
             let mut buf = vec![0u8; body as usize];
             f.read_exact(&mut buf).ok()?;
             return Some(buf);
         }
-        pos += size;
+        pos = pos.checked_add(size)?;
     }
     None
 }
@@ -166,6 +167,22 @@ mod tests {
         v.extend_from_slice(t);
         v.extend_from_slice(payload);
         v
+    }
+
+    /// Damaged files hold absurd box sizes; they must end the search, not
+    /// crash it or send it round in circles.
+    #[test]
+    fn damaged_sizes() {
+        let mut huge = 1u32.to_be_bytes().to_vec();
+        huge.extend_from_slice(b"free");
+        huge.extend_from_slice(&(u64::MAX - 3).to_be_bytes());
+        let mut buf = bx(b"ftyp", b"isomisom");
+        buf.extend_from_slice(&huge);
+        assert_eq!(boxes(&buf).count(), 1);
+        let p = std::env::temp_dir().join(format!("tv-video-{}.mp4", std::process::id()));
+        std::fs::write(&p, &buf).unwrap();
+        assert!(probe(&p).is_none());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

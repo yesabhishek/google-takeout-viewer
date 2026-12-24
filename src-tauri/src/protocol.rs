@@ -62,6 +62,10 @@ impl Resp {
 
 pub type Reply = Box<dyn FnOnce(Resp) + Send>;
 
+/// Stills are handed to the web view whole. Beyond this size (giant TIFF scans,
+/// stitched panoramas) a large preview is sent instead of filling the memory.
+const MAX_WHOLE: u64 = 160 * 1024 * 1024;
+
 /// Per-request chunk for ranged media. WebKit asks for the rest as it plays.
 const CHUNK: u64 = 4 * 1024 * 1024;
 
@@ -207,6 +211,16 @@ pub fn motion_offset(state: &AppState, id: i64, row_path: &std::path::Path, know
     found
 }
 
+/// A large JPEG made on the fly, for what the web view can't show itself.
+fn preview(path: &std::path::Path) -> Resp {
+    let _drive = DRIVE.acquire(Prio::Interactive);
+    let made = std::panic::catch_unwind(|| crate::thumbs::image_thumb(path, 3072));
+    match made.ok().flatten() {
+        Some(b) => Resp::bytes(200, "image/jpeg", Arc::new(b)),
+        None => Resp::text(415, "cannot decode"),
+    }
+}
+
 pub fn handle(state: Arc<AppState>, path: &str, range: Option<String>, reply: Reply) {
     let path = path.split('?').next().unwrap_or("");
     let mut parts = path.trim_start_matches('/').split('/');
@@ -234,6 +248,9 @@ pub fn handle(state: Arc<AppState>, path: &str, range: Option<String>, reply: Re
             let Some(row) = media_row(&state, id) else {
                 return reply(Resp::text(404, "not found"));
             };
+            if row.kind == 0 && std::fs::metadata(&row.path).is_ok_and(|m| m.len() > MAX_WHOLE) {
+                return reply(preview(&row.path));
+            }
             let ext = takeout::ext_of(&row.name);
             reply(file_resp(row.path, 0, mime_for(&ext), range.as_deref(), row.kind == 0))
         }
@@ -258,14 +275,7 @@ pub fn handle(state: Arc<AppState>, path: &str, range: Option<String>, reply: Re
             let Some(row) = media_row(&state, id) else {
                 return reply(Resp::text(404, "not found"));
             };
-            let preview = {
-                let _drive = DRIVE.acquire(Prio::Interactive);
-                crate::thumbs::image_thumb(&row.path, 3072)
-            };
-            match preview {
-                Some(b) => reply(Resp::bytes(200, "image/jpeg", Arc::new(b))),
-                None => reply(Resp::text(415, "cannot decode")),
-            }
+            reply(preview(&row.path))
         }
         _ => reply(Resp::text(404, "unknown route")),
     }

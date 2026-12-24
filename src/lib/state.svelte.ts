@@ -16,6 +16,10 @@ export type View =
   | { kind: "search"; q: string }
   | { kind: "library" };
 
+/** Views that are filters of the one timeline. */
+export const TIMELINE_VIEWS = ["photos", "favorites", "videos", "live", "archive", "trash"] as const;
+export type TimelineView = (typeof TIMELINE_VIEWS)[number];
+
 export interface ViewerState {
   timeline: Timeline;
   index: number;
@@ -40,7 +44,8 @@ class App {
   view = $state<View>({ kind: "photos" });
   history: View[] = [];
   status = $state<Status | null>(null);
-  sidebar = $state(true);
+  /** The month at the top of the timeline, shown as the page title. */
+  place = $state("");
   rowHeight = $state(loadNum("rowHeight", 210));
   selection = new SvelteSet<number>();
   /** The timeline currently on screen (selection & viewer navigate it). */
@@ -48,6 +53,8 @@ class App {
   viewer = $state.raw<ViewerState | null>(null);
   revealId = $state<number | null>(null);
   exporting = $state.raw<number[] | null>(null);
+  /** Export problems to list, one line per file. */
+  problems = $state.raw<string[] | null>(null);
   query = $state("");
   generation = $state(0);
   toasts = $state<Toast[]>([]);
@@ -56,8 +63,11 @@ class App {
 
 export const app = new App();
 
+export const ROW_MIN = 96;
+export const ROW_MAX = 420;
+
 export function setRowHeight(h: number) {
-  app.rowHeight = Math.round(Math.min(420, Math.max(96, h)));
+  app.rowHeight = Math.round(Math.min(ROW_MAX, Math.max(ROW_MIN, h)));
   try {
     localStorage.setItem("rowHeight", String(app.rowHeight));
   } catch {

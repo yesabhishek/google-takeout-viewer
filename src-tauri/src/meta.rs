@@ -5,7 +5,7 @@ use chrono::{Local, NaiveDate, TimeZone};
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 use crate::video;
 
@@ -32,6 +32,43 @@ fn read_head(f: &mut File) -> std::io::Result<Vec<u8>> {
 
 pub fn fingerprint(head: &[u8], size: u64) -> i64 {
     (xxh3_64(head) ^ size.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as i64
+}
+
+/// A second, deeper checksum for files whose `fingerprint` matches. Two photos
+/// can share a size and their first 128 KB (uncompressed formats, blank scans),
+/// and hiding one of them as a "duplicate" would make it look lost. Smaller and
+/// uncompressed files are read completely, big ones at four more places.
+pub fn deep_check(path: &Path, size: u64, fp: i64) -> Option<i64> {
+    const FULL: u64 = 4 * 1024 * 1024;
+    const SAMPLE: u64 = 64 * 1024;
+    if size <= HEAD as u64 {
+        return Some(fp); // the fingerprint already covers every byte
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let uncompressed = matches!(
+        ext.as_str(),
+        "bmp" | "tif" | "tiff" | "ico" | "dng" | "raw" | "arw" | "srf" | "sr2" | "nef" | "nrw" | "raf" | "orf" | "rw2"
+    );
+    let mut f = File::open(path).ok()?;
+    let mut sum = Xxh3::new();
+    let mut buf = Vec::new();
+    if size <= FULL || uncompressed {
+        loop {
+            buf.clear();
+            if Read::by_ref(&mut f).take(1 << 20).read_to_end(&mut buf).ok()? == 0 {
+                break;
+            }
+            sum.update(&buf);
+        }
+    } else {
+        for at in [size / 4, size / 2, size / 4 * 3, size - SAMPLE] {
+            buf.clear();
+            f.seek(SeekFrom::Start(at)).ok()?;
+            Read::by_ref(&mut f).take(SAMPLE).read_to_end(&mut buf).ok()?;
+            sum.update(&buf);
+        }
+    }
+    Some(sum.digest() as i64)
 }
 
 /// Read what the index needs from one file. `None` means the file could not be
@@ -75,7 +112,8 @@ pub fn extract(path: &Path, kind: i64, ext: &str, size: u64) -> Option<FileMeta>
         .ok()
         .or_else(|| {
             // HEIF/PNG/WebP may keep EXIF beyond the first block.
-            if matches!(ext, "jpg" | "jpeg" | "jpe" | "jfif") {
+            // The parser loads TIFF-based files whole, so leave out giant ones.
+            if matches!(ext, "jpg" | "jpeg" | "jpe" | "jfif") || size > 256 * 1024 * 1024 {
                 return None;
             }
             let mut r = BufReader::new(File::open(path).ok()?);

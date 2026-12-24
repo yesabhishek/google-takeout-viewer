@@ -1,7 +1,6 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
   import { untrack } from "svelte";
-  import { mdiCheckCircle, mdiCheck, mdiStar, mdiMotionPlayOutline, mdiPlay, mdiImageBrokenVariant } from "@mdi/js";
+  import { Check, Heart, CircleDot, Play, ImageOff } from "lucide";
   import Icon from "./Icon.svelte";
   import { callBin, mediaUrl } from "../lib/api";
   import {
@@ -23,17 +22,15 @@
     filter,
     emptyTitle = "No photos here yet",
     emptyText = "",
-    children,
-  }: { filter: Record<string, unknown>; emptyTitle?: string; emptyText?: string; children?: Snippet } = $props();
+  }: { filter: Record<string, unknown>; emptyTitle?: string; emptyText?: string } = $props();
 
-  const PAD_L = 16;
+  const PAD_L = 24;
   const PAD_R = 60;
   const PAD_TOP = 4;
 
   let scroller: HTMLDivElement | undefined = $state();
   let clientW = $state(0);
   let viewH = $state(0);
-  let headH = $state(0);
   let scrollTop = $state(0);
   let tl = $state.raw<Timeline | null>(null);
   let loading = $state(true);
@@ -53,7 +50,7 @@
     resizeTimer = setTimeout(() => (layoutW = w), 90);
   });
 
-  const gridTop = $derived(headH + PAD_TOP);
+  const gridTop = PAD_TOP;
   const rowH = $derived(Math.max(90, Math.min(app.rowHeight, (layoutW - PAD_L - PAD_R) / 2.2)));
   const L = $derived.by<Layout | null>(() => {
     if (!tl || layoutW <= 0) return null;
@@ -109,8 +106,6 @@
   });
 
   let raf = 0;
-  let scrolling = $state(false);
-  let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   function onScroll() {
     if (raf) return;
     raf = requestAnimationFrame(() => {
@@ -118,9 +113,6 @@
       if (!scroller) return;
       scrollTop = scroller.scrollTop;
       remember();
-      scrolling = true;
-      clearTimeout(scrollTimer);
-      scrollTimer = setTimeout(() => (scrolling = false), 900);
     });
   }
 
@@ -271,7 +263,10 @@
     return monthYear(tl.ts[i]);
   }
   const hoverLabel = $derived(hoverY === null ? "" : labelAt((hoverY / viewH) * maxScroll));
-  const currentLabel = $derived(labelAt(scrollTop));
+  // The page title follows the timeline.
+  $effect(() => {
+    if (L && tl) app.place = labelAt(scrollTop);
+  });
 
   function scrubTo(e: PointerEvent) {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -285,48 +280,42 @@
 
 <div class="wrap">
   <div
-    class="scroller"
-    class:selecting={app.selection.size > 0}
+    class={["scroller", { selecting: app.selection.size > 0 }]}
     bind:this={scroller}
     bind:clientWidth={clientW}
     bind:clientHeight={viewH}
     onscroll={onScroll}
     onwheel={onWheel}
   >
-    <div class="head" bind:offsetHeight={headH}>
-      {@render children?.()}
-    </div>
-
     {#if error}
-      <div class="empty"><div class="et">Couldn’t load this view</div><div class="muted">{error}</div></div>
+      <div class="empty"><div class="h2">Couldn’t load this view</div><p>{error}</p></div>
     {:else if tl && tl.n === 0 && !loading}
       <div class="empty">
-        <div class="et">{emptyTitle}</div>
-        {#if emptyText}<div class="muted">{emptyText}</div>{/if}
+        <div class="h2">{emptyTitle}</div>
+        {#if emptyText}<p>{emptyText}</p>{/if}
       </div>
     {/if}
 
     {#if L && tl}
-      {@const t = tl}
+      {const t = $derived(tl)}
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="canvas" style="height:{L.height + 48}px; margin-left:{PAD_L}px; width:{L.width}px" onclick={onClick}>
         {#each visibleHeaders as h (h.first)}
-          {@const all = dayAllSelected(h.first, h.last)}
-          <div class="dh" class:all style="left:{h.x}px; top:{h.y}px; max-width:{Math.max(h.width, 160)}px" data-first={h.first} data-last={h.last}>
-            <button class="hcheck" title="Select day">
-              <Icon path={all ? mdiCheckCircle : mdiCheck} size={all ? 22 : 16} />
-            </button>
-            <span>{dayLabel(h.day)}</span>
+          {const all = $derived(dayAllSelected(h.first, h.last))}
+          {const label = $derived(dayLabel(h.day, h.newYear))}
+          <div class={["dh", { all }]} style="left:{h.x}px; top:{h.y}px; max-width:{Math.max(h.width, 160)}px" data-first={h.first} data-last={h.last}>
+            <span class="date">{label.date}</span>
+            <span class="wd">{label.weekday}</span>
+            <button class="hcheck">{all ? "Deselect" : "Select"}</button>
           </div>
         {/each}
         {#each visible as i (t.ids[i])}
-          {@const id = t.ids[i]}
-          {@const f = t.flags[i]}
-          {@const sel = app.selection.has(id)}
+          {const id = $derived(t.ids[i])}
+          {const f = $derived(t.flags[i])}
+          {const sel = $derived(app.selection.has(id))}
           <div
-            class="tile"
-            class:sel
+            class={["tile", { sel }]}
             data-i={i}
             style="transform:translate({L.x[i]}px,{L.y[i]}px); width:{L.tw[i]}px; height:{L.th[i]}px"
           >
@@ -339,17 +328,17 @@
               onload={imgLoaded}
               onerror={imgError}
             />
-            <span class="brokenmark"><Icon path={mdiImageBrokenVariant} size={28} /></span>
+            <span class="brokenmark"><Icon icon={ImageOff} size={22} /></span>
             {#if f & FLAG_VIDEO}
-              <span class="badge">{fmtDuration(t.dur[i])}<Icon path={mdiPlay} size={18} /></span>
+              <span class="badge"><Icon icon={Play} size={11} fill />{fmtDuration(t.dur[i])}</span>
             {:else if f & FLAG_LIVE}
-              <span class="badge"><Icon path={mdiMotionPlayOutline} size={18} /></span>
+              <span class="badge"><Icon icon={CircleDot} size={13} />Live</span>
             {/if}
             {#if f & FLAG_FAV}
-              <span class="fav"><Icon path={mdiStar} size={18} /></span>
+              <span class="fav"><Icon icon={Heart} size={15} fill /></span>
             {/if}
-            <button class="check" title="Select" tabindex="-1">
-              <Icon path={sel ? mdiCheckCircle : mdiCheck} size={sel ? 24 : 16} />
+            <button class="check" title="Select" aria-label="Select" tabindex="-1">
+              <Icon icon={Check} size={15} />
             </button>
           </div>
         {/each}
@@ -359,8 +348,7 @@
 
   {#if showScrubber}
     <div
-      class="scrub"
-      class:active={dragging || hoverY !== null}
+      class={["scrub", { active: dragging || hoverY !== null }]}
       role="scrollbar"
       aria-controls="grid"
       aria-valuenow={Math.round((scrollTop / maxScroll) * 100)}
@@ -389,8 +377,6 @@
       {#if hoverY !== null}
         <div class="hline" style="top:{hoverY}px"></div>
         <div class="bubble" style="top:{hoverY}px">{hoverLabel}</div>
-      {:else if scrolling && currentLabel}
-        <div class="bubble soft" style="top:{thumbTop}px">{currentLabel}</div>
       {/if}
     </div>
   {/if}
@@ -399,13 +385,13 @@
 <style>
   .wrap {
     position: relative;
-    height: 100%;
+    flex: 1;
+    min-height: 0;
   }
   .scroller {
     height: 100%;
     overflow-y: auto;
     overflow-x: hidden;
-    padding-top: 4px;
     scrollbar-width: none;
   }
   .scroller::-webkit-scrollbar {
@@ -416,52 +402,55 @@
     contain: strict;
   }
   .empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 120px 24px;
-    text-align: center;
-  }
-  .et {
-    font-size: 20px;
+    max-width: 460px;
+    padding: 36px var(--pad);
     color: var(--text-2);
+  }
+  .empty .h2 {
+    color: var(--text);
+  }
+  .empty p {
+    margin: 6px 0 0;
   }
 
   .dh {
     position: absolute;
-    height: 52px;
+    height: 38px;
+    padding-bottom: 8px;
     display: flex;
-    align-items: center;
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--text);
+    align-items: flex-end;
+    gap: 7px;
+    font-size: 13px;
+    line-height: 20px;
     white-space: nowrap;
     overflow: hidden;
-    padding-top: 8px;
+  }
+  .date {
+    font-weight: 640;
+  }
+  .wd {
+    color: var(--text-3);
   }
   .hcheck {
-    width: 0;
-    height: 24px;
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-    color: var(--text-3);
-    overflow: hidden;
-    transition: width 0.15s, margin 0.15s;
-    flex: none;
+    padding: 0 7px;
+    border-radius: 5px;
+    background: var(--fill);
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 600;
+    opacity: 0;
+  }
+  .hcheck:hover {
+    background: var(--fill-2);
+    color: var(--text);
+  }
+  .hcheck:focus-visible {
+    outline-offset: -2px;
   }
   .dh:hover .hcheck,
-  .selecting .hcheck,
-  .dh.all .hcheck {
-    width: 24px;
-    margin-right: 8px;
-    border: 1.5px solid var(--text-3);
-  }
-  .dh.all .hcheck {
-    border: 0;
-    color: var(--primary);
+  .hcheck:focus-visible,
+  .selecting .hcheck {
+    opacity: 1;
   }
 
   .tile {
@@ -469,6 +458,7 @@
     left: 0;
     top: 0;
     overflow: hidden;
+    border-radius: 3px;
     background: var(--placeholder);
     cursor: pointer;
     will-change: transform;
@@ -479,10 +469,7 @@
     object-fit: cover;
     display: block;
     opacity: 0;
-    transition:
-      opacity 0.22s ease,
-      transform 0.16s ease,
-      border-radius 0.16s ease;
+    transition: opacity 0.2s ease;
   }
   .tile img:global(.ok) {
     opacity: 1;
@@ -497,79 +484,81 @@
   .tile img:global(.broken) + .brokenmark {
     display: grid;
   }
+  /* Picked photos keep their size and get a marigold frame, like a grease
+     pencil mark on a contact sheet. */
   .tile::after {
     content: "";
     position: absolute;
     inset: 0;
-    background: linear-gradient(to bottom, rgba(0, 0, 0, 0.38), transparent 34%);
-    opacity: 0;
-    transition: opacity 0.15s;
+    border-radius: inherit;
     pointer-events: none;
   }
-  .tile:hover::after,
-  .selecting .tile::after {
-    opacity: 1;
-  }
-  .tile.sel {
-    background: var(--primary-container);
-  }
-  .tile.sel img {
-    transform: scale(0.86);
-    border-radius: 6px;
+  .tile:hover::after {
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.5);
   }
   .tile.sel::after {
-    opacity: 0;
+    box-shadow: inset 0 0 0 4px var(--mark), inset 0 0 0 5px rgba(0, 0, 0, 0.35);
   }
   .check {
     position: absolute;
-    top: 6px;
-    left: 6px;
+    top: 8px;
+    left: 8px;
+    z-index: 2;
     width: 24px;
     height: 24px;
-    border-radius: 50%;
-    border: 1.5px solid rgba(255, 255, 255, 0.92);
-    color: rgba(255, 255, 255, 0.95);
     display: grid;
     place-items: center;
+    border-radius: 6px;
+    background: rgba(18, 21, 22, 0.55);
+    color: #fff;
     opacity: 0;
-    transition: opacity 0.12s, background 0.12s;
-    z-index: 2;
   }
   .check:hover {
-    background: rgba(255, 255, 255, 0.25);
+    background: rgba(18, 21, 22, 0.85);
   }
   .tile:hover .check,
   .selecting .check {
     opacity: 1;
   }
-  .tile.sel .check {
-    opacity: 1;
-    border: 0;
-    color: var(--primary);
-    background: var(--bg);
+  /* While picking, an empty box means "not picked". */
+  .selecting .check {
+    box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.9);
+  }
+  .selecting .check :global(svg) {
+    visibility: hidden;
+  }
+  .selecting .tile.sel .check {
+    background: var(--mark);
+    color: var(--on-mark);
+    box-shadow: none;
+  }
+  .selecting .tile.sel .check :global(svg) {
+    visibility: visible;
   }
   .badge {
     position: absolute;
-    top: 6px;
-    right: 6px;
+    right: 7px;
+    bottom: 7px;
+    z-index: 1;
+    height: 20px;
+    padding: 0 7px;
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
+    border-radius: 5px;
+    background: rgba(18, 21, 22, 0.62);
     color: #fff;
-    font-size: 13px;
-    font-weight: 500;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
-    z-index: 1;
+    font-size: 11.5px;
+    font-weight: 600;
     pointer-events: none;
   }
   .fav {
     position: absolute;
-    left: 6px;
-    bottom: 6px;
-    color: #fff;
-    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6));
+    left: 9px;
+    bottom: 9px;
     z-index: 1;
+    color: #fff;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));
     pointer-events: none;
   }
 
@@ -585,50 +574,44 @@
   }
   .yr {
     position: absolute;
-    right: 10px;
-    font-size: 11px;
+    right: 16px;
+    font-size: 11.5px;
+    font-weight: 520;
     color: var(--text-3);
     transform: translateY(-50%);
     pointer-events: none;
-    opacity: 0.75;
-    transition: opacity 0.15s;
   }
   .scrub.active .yr {
-    opacity: 1;
+    color: var(--text);
   }
   .pos {
     position: absolute;
-    right: 6px;
-    width: 26px;
-    height: 2px;
-    background: var(--primary);
-    border-radius: 1px;
+    right: 0;
+    width: 12px;
+    height: 3px;
+    border-radius: 2px 0 0 2px;
+    background: var(--mark);
     pointer-events: none;
   }
   .hline {
     position: absolute;
     right: 0;
-    width: 56px;
+    width: 12px;
     height: 1px;
-    background: var(--text-3);
+    background: var(--text);
     pointer-events: none;
   }
   .bubble {
     position: absolute;
     right: 60px;
     transform: translateY(-50%);
-    background: var(--bg);
-    color: var(--text);
-    padding: 6px 12px;
-    border-radius: 16px;
-    box-shadow: var(--shadow);
-    white-space: nowrap;
-    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 7px;
+    background: var(--text);
+    color: var(--bg);
     font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
     pointer-events: none;
-  }
-  .bubble.soft {
-    background: var(--primary-container);
-    color: var(--on-primary-container);
   }
 </style>

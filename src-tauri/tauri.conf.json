@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Takeout Viewer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "com.yesabhishek.takeoutviewer",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' gp: http://gp.localhost data: blob:; media-src 'self' gp: http://gp.localhost blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost gp: http://gp.localhost"
+      "csp": "default-src 'self'; img-src 'self' gp: http://gp.localhost data: blob:; media-src 'self' gp: http://gp.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost gp: http://gp.localhost"
     }
   },
   "bundle": {

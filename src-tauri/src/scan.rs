@@ -2,12 +2,13 @@
 //! photos, edits, albums, people). Incremental: unchanged files are skipped.
 
 use rayon::prelude::*;
-use rusqlite::params;
+use rusqlite::{params, Transaction};
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 use crate::diskio::{Prio, DRIVE};
@@ -45,17 +46,23 @@ pub fn start(state: &Arc<AppState>) -> bool {
             return false;
         }
         *s = crate::state::ScanStatus { running: true, phase: "walk".into(), ..Default::default() };
+        // Under the lock, so an `interrupt` lands on exactly one scan.
+        state.scan_cancel.store(false, Ordering::SeqCst);
+        state.scan_again.store(false, Ordering::SeqCst);
     }
-    state.scan_cancel.store(false, Ordering::SeqCst);
     // The scan has the drive to itself; thumbnails for visible photos still work.
     state.thumbs.set_scanning(true);
     let st = state.clone();
     std::thread::Builder::new()
         .name("scan".into())
         .spawn(move || {
-            let res = run(&st);
+            // Even a bug here must not leave the app "scanning" forever.
+            let res = catch_unwind(AssertUnwindSafe(|| run(&st)))
+                .unwrap_or_else(|_| Err("The scan stopped unexpectedly. Nothing was removed from your library.".into()));
             st.thumbs.set_scanning(false);
+            let mut again = false;
             st.update_scan(|s| {
+                again = st.scan_again.swap(false, Ordering::SeqCst);
                 s.running = false;
                 s.phase = "done".into();
                 s.finished_at = Some(now());
@@ -64,11 +71,52 @@ pub fn start(state: &Arc<AppState>) -> bool {
                 }
             });
             st.changed();
-            st.queue_all_thumbs();
+            if again {
+                start(&st);
+            } else {
+                st.queue_all_thumbs();
+            }
         })
         .expect("spawn scan thread");
     true
 }
+
+/// The library folders changed. A running scan works from the old list, so
+/// stop it and scan again. Returns false if no scan was running.
+pub fn interrupt(state: &AppState) -> bool {
+    let s = state.scan.lock().unwrap();
+    if s.running {
+        state.scan_again.store(true, Ordering::SeqCst);
+        state.scan_cancel.store(true, Ordering::SeqCst);
+    }
+    s.running
+}
+
+/// Stop scanning because the user asked to.
+pub fn cancel(state: &AppState) {
+    let _s = state.scan.lock().unwrap();
+    state.scan_again.store(false, Ordering::SeqCst);
+    state.scan_cancel.store(true, Ordering::SeqCst);
+}
+
+/// Whether the library still has the folders this scan started with. Checked
+/// inside every transaction, so a folder removed mid-scan can't come back.
+fn same_sources(tx: &Transaction, roots: &HashMap<i64, PathBuf>) -> rusqlite::Result<bool> {
+    let mut st = tx.prepare_cached("SELECT path FROM sources WHERE id=?1")?;
+    for (id, path) in roots {
+        let mut rows = st.query([id])?;
+        let same = match rows.next()? {
+            Some(r) => Path::new(&r.get::<_, String>(0)?) == path,
+            None => false,
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+const FOLDERS_CHANGED: &str = "Your library folders changed during the scan. Press Rescan to finish it.";
 
 /// Run a scan on the current thread (CLI).
 pub fn run_blocking(state: &Arc<AppState>) -> Result<(), String> {
@@ -160,7 +208,7 @@ fn run(state: &Arc<AppState>) -> Result<(), String> {
             }
             DRIVE.report(kind.is_some());
             let n = read_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % 500 == 0 {
+            if n.is_multiple_of(500) {
                 state.update_scan(|s| s.done = n);
             }
             (i, kind)
@@ -231,6 +279,17 @@ fn run(state: &Arc<AppState>) -> Result<(), String> {
         s.message = format!("Reading {} photos and videos", todo.len());
     });
     let mut last_link = Instant::now();
+    let mut link_every = Duration::from_secs(8);
+    // Ids are never reused: the web view caches images by id, so a recycled one
+    // could show the wrong photo.
+    let mut next_id: i64 = state.db.read(|c| {
+        c.query_row(
+            "SELECT 1 + MAX(COALESCE((SELECT MAX(id) FROM items), 0),
+                            COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='last_item_id'), 0))",
+            [],
+            |r| r.get(0),
+        )
+    })?;
     let mut done = 0usize;
     let mut unreadable = 0usize;
     for chunk in todo.chunks(64) {
@@ -247,7 +306,8 @@ fn run(state: &Arc<AppState>) -> Result<(), String> {
                 }
                 let m = {
                     let _drive = DRIVE.acquire(Prio::Background);
-                    meta::extract(&e.path, e.kind, &e.ext, e.size)
+                    // A damaged file may trip up a parser. Skip that one file.
+                    catch_unwind(AssertUnwindSafe(|| meta::extract(&e.path, e.kind, &e.ext, e.size))).unwrap_or(None)
                 };
                 // An unplugged drive is not a read error; the check below stops the scan.
                 if m.is_none() && !roots[&e.source_id].is_dir() {
@@ -262,8 +322,11 @@ fn run(state: &Arc<AppState>) -> Result<(), String> {
         still_online(&roots)?;
         // Files that could not be read stay as they were and are retried next scan.
         unreadable += metas.iter().filter(|m| m.is_none()).count();
-        state.db.write(|c| {
+        let current = state.db.write(|c| {
             let tx = c.transaction()?;
+            if !same_sources(&tx, &roots)? {
+                return Ok(false);
+            }
             {
                 let mut st = tx.prepare_cached(UPSERT)?;
                 for (k, &i) in chunk.iter().enumerate() {
@@ -309,20 +372,34 @@ fn run(state: &Arc<AppState>) -> Result<(), String> {
                         sc.map(|s| s.trashed).unwrap_or(false),
                         m.motion,
                         sc_path,
+                        next_id,
                     ])?;
+                    next_id += 1;
                 }
+                tx.execute(
+                    "INSERT INTO settings(key,value) VALUES('last_item_id',?1)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [(next_id - 1).to_string()],
+                )?;
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(true)
         })?;
+        if !current {
+            return Err(FOLDERS_CHANGED.into());
+        }
         done += chunk.len();
         state.update_scan(|s| {
             s.done = done;
             s.skipped = unreadable;
         });
         // Show progress in the grid while a big import runs.
-        if last_link.elapsed().as_secs() >= 8 && done < todo.len() {
+        // Linking looks at the whole library, so do it less often as that grows.
+        if last_link.elapsed() >= link_every && done < todo.len() {
+            let t = Instant::now();
             relink(state)?;
             state.changed();
+            link_every = link_every.max(t.elapsed() * 15);
             last_link = Instant::now();
         }
     }
@@ -335,8 +412,11 @@ fn run(state: &Arc<AppState>) -> Result<(), String> {
     });
     still_online(&roots)?;
     let seen: HashSet<String> = media.iter().map(|e| e.path.to_string_lossy().to_string()).collect();
-    state.db.write(|c| {
+    let current = state.db.write(|c| {
         let tx = c.transaction()?;
+        if !same_sources(&tx, &roots)? {
+            return Ok(false);
+        }
         {
             let mut st = tx.prepare_cached(
                 "UPDATE items SET sc_ts=?2, sc_ctime=?3, description=?4, people=?5, sc_fav=?6,
@@ -404,10 +484,16 @@ fn run(state: &Arc<AppState>) -> Result<(), String> {
                 tx.execute("UPDATE sources SET last_scan=?1 WHERE id=?2", params![ts, sid])?;
             }
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(true)
     })?;
+    if !current {
+        return Err(FOLDERS_CHANGED.into());
+    }
 
+    let checked = verify_duplicates(state, &roots);
     relink(state)?;
+    checked?;
     let mut problems: Vec<String> = Vec::new();
     if unreadable > 0 {
         problems.push(format!("{unreadable} files couldn't be read and will be retried next scan"));
@@ -436,10 +522,81 @@ fn fmt_secs(s: u64) -> String {
     }
 }
 
+/// Before anything is hidden as a duplicate, look deeper into the files that
+/// seem identical (see `meta::deep_check`). A file that turns out to be
+/// different gets a fingerprint of its own, so it shows up as its own photo
+/// with its own thumbnail. Each file is only checked once.
+fn verify_duplicates(state: &AppState, roots: &HashMap<i64, PathBuf>) -> Result<(), String> {
+    const TWINS: &str = "(fp, size) IN (SELECT fp, size FROM items GROUP BY fp, size HAVING COUNT(*) > 1)";
+    let todo: Vec<(i64, i64, String, i64, i64)> = state.db.read(|c| {
+        let mut st = c.prepare(&format!(
+            "SELECT id, source_id, path, size, fp FROM items WHERE deep IS NULL AND {TWINS} ORDER BY path"
+        ))?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        rows.collect()
+    })?;
+    state.update_scan(|s| {
+        s.phase = "duplicates".into();
+        s.done = 0;
+        s.total = todo.len();
+        s.message = format!("Double-checking {} possible duplicates", todo.len());
+    });
+    let mut done = 0;
+    for chunk in todo.chunks(64) {
+        cancelled(state)?;
+        still_online(roots)?;
+        let sums: Vec<Option<i64>> = chunk
+            .par_iter()
+            .map(|(_, source, path, size, fp)| {
+                if !roots.contains_key(source) || state.scan_cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let _drive = DRIVE.acquire(Prio::Background);
+                let sum = meta::deep_check(Path::new(path), *size as u64, *fp);
+                DRIVE.report(sum.is_some());
+                sum
+            })
+            .collect();
+        state.db.write(|c| {
+            let tx = c.transaction()?;
+            {
+                let mut st = tx.prepare_cached("UPDATE items SET deep=?1 WHERE id=?2 AND fp=?3")?;
+                for ((id, _, _, _, fp), sum) in chunk.iter().zip(&sums) {
+                    if let Some(sum) = sum {
+                        st.execute(params![sum, id, fp])?;
+                    }
+                }
+            }
+            tx.commit()
+        })?;
+        done += chunk.len();
+        state.update_scan(|s| s.done = done);
+    }
+    // The first file of a group keeps the shared fingerprint; others keep it
+    // only if their contents really match.
+    state.db.write(|c| {
+        let tx = c.transaction()?;
+        let rows: Vec<(i64, i64, i64, i64)> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT id, fp, size, deep FROM items WHERE deep IS NOT NULL AND {TWINS} ORDER BY id"
+            ))?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut first: HashMap<(i64, i64), i64> = HashMap::new();
+        for (id, fp, size, deep) in rows {
+            if *first.entry((fp, size)).or_insert(deep) != deep {
+                tx.execute("UPDATE items SET fp=?1 WHERE id=?2", params![fp ^ deep.rotate_left(17), id])?;
+            }
+        }
+        tx.commit()
+    })
+}
+
 const UPSERT: &str = "INSERT INTO items (source_id, path, dir_key, name, kind, size, mtime, fp, width, height,
     duration_ms, meta_ts, sc_ts, sc_ctime, taken_ts, camera, lat, lon, description, people, sc_fav,
-    sc_archived, sc_trashed, motion, sidecar)
-  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
+    sc_archived, sc_trashed, motion, sidecar, id)
+  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
   ON CONFLICT(path) DO UPDATE SET source_id=excluded.source_id, dir_key=excluded.dir_key,
     name=excluded.name, kind=excluded.kind, size=excluded.size, mtime=excluded.mtime, fp=excluded.fp,
     width=excluded.width, height=excluded.height, duration_ms=excluded.duration_ms,
@@ -447,7 +604,7 @@ const UPSERT: &str = "INSERT INTO items (source_id, path, dir_key, name, kind, s
     taken_ts=excluded.taken_ts, camera=excluded.camera, lat=excluded.lat, lon=excluded.lon,
     description=excluded.description, people=excluded.people, sc_fav=excluded.sc_fav,
     sc_archived=excluded.sc_archived, sc_trashed=excluded.sc_trashed, motion=excluded.motion,
-    motion_offset=NULL, sidecar=excluded.sidecar";
+    motion_offset=NULL, sidecar=excluded.sidecar, deep=NULL";
 
 /// List one library folder. Returns how many entries could not be read.
 fn walk(
@@ -550,6 +707,11 @@ fn walk(
 // ---------------------------------------------------------------------------
 // Linking
 
+/// The columns `relink` computes, as stored: hidden, canonical_id,
+/// live_video_id, live_parent_id, edited_id, original_id, taken_ts, fav,
+/// archived, trashed.
+type Linked = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64, bool, bool, bool);
+
 struct Row {
     id: i64,
     dir_key: String,
@@ -564,7 +726,7 @@ struct Row {
     sc_archived: bool,
     sc_trashed: bool,
     user_fav: Option<bool>,
-    old: (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64, bool, bool, bool),
+    old: Linked,
 }
 
 /// Recompute duplicates, Live Photo pairs, edited versions, album

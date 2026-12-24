@@ -98,6 +98,8 @@ export interface ExportStatus {
   done: number;
   total: number;
   failed: number;
+  /** Stopped before every item was handled. */
+  cancelled: boolean;
   current: string;
   dest: string;
   errors: string[];

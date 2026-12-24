@@ -5,6 +5,7 @@
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,16 +20,48 @@ const GIF: &[u8] = &[
     0x02, 0x44, 0x01, 0x00, 0x3B,
 ];
 
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+/// Everything about every file and folder that a careless app could change:
+/// contents, size, dates, permissions and, on Unix, the change time, which
+/// moves on any write, rename, link or attribute change and can't be set back.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime, bool, i128)> {
     walkdir::WalkDir::new(root)
         .into_iter()
         .flatten()
-        .filter(|e| e.file_type().is_file())
         .map(|e| {
-            let md = e.metadata().unwrap();
-            (e.path().to_path_buf(), (std::fs::read(e.path()).unwrap(), md.modified().unwrap()))
+            let md = std::fs::symlink_metadata(e.path()).unwrap();
+            let bytes = if md.is_file() { std::fs::read(e.path()).unwrap() } else { Vec::new() };
+            #[cfg(unix)]
+            let changed = {
+                use std::os::unix::fs::MetadataExt;
+                md.ctime() as i128 * 1_000_000_000 + md.ctime_nsec() as i128
+            };
+            #[cfg(not(unix))]
+            let changed = 0;
+            (e.path().to_path_buf(), (bytes, md.modified().unwrap(), md.permissions().readonly(), changed))
         })
         .collect()
+}
+
+fn fresh(tag: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("tv-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    base
+}
+
+fn scanned(state: &AppState) {
+    wait("scan", || !state.scan.lock().unwrap().running && !state.scan_again.load(Ordering::SeqCst));
+}
+
+fn ints(state: &AppState, sql: &str) -> Vec<i64> {
+    state
+        .db
+        .read(|c| {
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+        .unwrap()
 }
 
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
@@ -140,5 +173,151 @@ fn empty_looking_folder_keeps_its_index() {
     assert!(crate::scan::start(&state));
     wait("rescan", || !state.scan.lock().unwrap().running);
     assert_eq!(count(&state), 1, "entries are kept when a folder suddenly looks empty");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Two different photos that share a size and their first 128 KB are both
+/// shown; only a true copy is folded away.
+#[test]
+fn look_alikes_are_not_hidden() {
+    let base = fresh("alike");
+    let year = base.join("lib/Photos from 2020");
+    let trip = base.join("lib/Trip");
+    std::fs::create_dir_all(&year).unwrap();
+    std::fs::create_dir_all(&trip).unwrap();
+    for big in [200 * 1024usize, 9 * 1024 * 1024] {
+        let mut a = GIF.to_vec();
+        a.resize(big, 0);
+        let mut b = a.clone();
+        b[big - 1000] = 1; // differs near the end only
+        std::fs::write(year.join(format!("scan{big}_a.gif")), &a).unwrap();
+        std::fs::write(year.join(format!("scan{big}_b.gif")), &b).unwrap();
+        std::fs::write(trip.join(format!("scan{big}_a.gif")), &a).unwrap();
+    }
+    let state = AppState::open(&base.join("data")).unwrap();
+    api::add_source(&state, base.join("lib").to_str().unwrap()).unwrap();
+    scanned(&state);
+    assert_eq!(state.scan.lock().unwrap().error, None);
+    assert_eq!(ints(&state, "SELECT COUNT(*) FROM items WHERE hidden=0"), [4]);
+    assert_eq!(ints(&state, "SELECT COUNT(*) FROM items WHERE hidden=1"), [2]);
+    // Separate thumbnails, too.
+    assert_eq!(ints(&state, "SELECT COUNT(DISTINCT fp) FROM items"), [4]);
+    // A rescan keeps it that way.
+    assert!(crate::scan::start(&state));
+    scanned(&state);
+    assert_eq!(ints(&state, "SELECT COUNT(*) FROM items WHERE hidden=0"), [4]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Removing a folder while it is being scanned must not bring it back, and its
+/// ids must never be handed to other photos.
+#[test]
+fn folders_changed_during_a_scan() {
+    let base = fresh("midscan");
+    let (one, two) = (base.join("one"), base.join("two"));
+    for (dir, n) in [(&one, 400), (&two, 20)] {
+        std::fs::create_dir_all(dir).unwrap();
+        for i in 0..n {
+            let mut g = GIF.to_vec();
+            g.extend_from_slice(format!("{}{i}", dir.display()).as_bytes());
+            std::fs::write(dir.join(format!("{i}.gif")), g).unwrap();
+        }
+    }
+    let state = AppState::open(&base.join("data")).unwrap();
+    let source = |s: &AppState| ints(s, "SELECT id FROM sources")[0];
+
+    api::add_source(&state, one.to_str().unwrap()).unwrap();
+    scanned(&state);
+    let highest = ints(&state, "SELECT MAX(id) FROM items")[0];
+    assert_eq!(highest, 400);
+    api::dispatch(&state, "remove_source", json!({ "id": source(&state) })).map(|_| ()).unwrap();
+
+    for _ in 0..5 {
+        api::add_source(&state, one.to_str().unwrap()).unwrap();
+        api::dispatch(&state, "remove_source", json!({ "id": source(&state) })).map(|_| ()).unwrap();
+        scanned(&state);
+        assert_eq!(ints(&state, "SELECT COUNT(*) FROM items"), [0]);
+    }
+
+    // A folder added mid-scan is picked up without pressing Rescan.
+    api::add_source(&state, one.to_str().unwrap()).unwrap();
+    api::add_source(&state, two.to_str().unwrap()).unwrap();
+    scanned(&state);
+    assert_eq!(ints(&state, "SELECT COUNT(*) FROM items"), [420]);
+    assert!(ints(&state, "SELECT MIN(id) FROM items")[0] > highest);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An index made by v0.2.0 (without the `deep` column) opens and keeps its data.
+#[test]
+fn upgrades_an_older_index() {
+    let base = fresh("upgrade");
+    let state = AppState::open(&base).unwrap();
+    state.db.set_setting("drive_mode", "gentle").unwrap();
+    state.db.write(|c| c.execute_batch("ALTER TABLE items DROP COLUMN deep")).unwrap();
+    drop(state);
+    let state = AppState::open(&base).unwrap();
+    assert_eq!(ints(&state, "SELECT COUNT(deep) FROM items"), [0]);
+    assert_eq!(state.db.setting("drive_mode").as_deref(), Some("gentle"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Every spelling of a path into the library is refused as an export folder.
+#[test]
+fn exports_stay_out_of_the_library() {
+    let base = fresh("dest").canonicalize().unwrap();
+    let lib = base.join("Takeout");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("a.gif"), GIF).unwrap();
+    let state = AppState::open(&base.join("data")).unwrap();
+    api::add_source(&state, lib.to_str().unwrap()).unwrap();
+    scanned(&state);
+    let mut bad = vec![
+        lib.clone(),
+        lib.join("new/deeper"),
+        base.join("missing/../Takeout/new"),
+        PathBuf::from("relative"),
+        PathBuf::new(),
+        base.join("data/exports"),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&lib, base.join("link")).unwrap();
+        bad.push(base.join("link/new"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        bad.push(base.join("TAKEOUT/new"));
+        bad.push(Path::new("/System/Volumes/Data").join(lib.strip_prefix("/").unwrap()).join("new"));
+    }
+    let before = snapshot(&lib);
+    for dest in bad {
+        assert!(export_to(&state, &[1], &dest, "original").is_err(), "{} must be refused", dest.display());
+        assert!(!state.export.lock().unwrap().running);
+    }
+    assert_eq!(before, snapshot(&lib));
+    export_to(&state, &[1], &base.join("ok"), "original").unwrap();
+    assert_eq!(std::fs::read(base.join("ok/a.gif")).unwrap(), GIF);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A photo that can't be converted is reported and leaves nothing behind.
+#[test]
+fn failed_conversion_leaves_nothing() {
+    let base = fresh("convert");
+    let lib = base.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("broken.gif"), b"not a photo at all").unwrap();
+    std::fs::write(lib.join("good.gif"), GIF).unwrap();
+    let state = AppState::open(&base.join("data")).unwrap();
+    api::add_source(&state, lib.to_str().unwrap()).unwrap();
+    scanned(&state);
+    let ids = ints(&state, "SELECT id FROM items");
+    export_to(&state, &ids, &base.join("out"), "png").unwrap();
+    let export = state.export.lock().unwrap().clone();
+    assert_eq!((export.done, export.failed), (2, 1));
+    assert!(export.errors[0].starts_with("broken.gif"), "{:?}", export.errors);
+    let names: Vec<_> = std::fs::read_dir(base.join("out")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(names, ["good.png"]);
     let _ = std::fs::remove_dir_all(&base);
 }

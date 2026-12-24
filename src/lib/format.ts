@@ -7,22 +7,22 @@ export function plural(n: number, one: string, many = one + "s") {
 
 const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000);
 
-const dayFmtThisYear = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
-const dayFmtOther = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const dayFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+const dayYearFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const weekdayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", timeZone: "UTC" });
 
-/** Header label for a local calendar day number (days since epoch). */
-export function dayLabel(day: number): string {
-  const t = today();
-  if (day === t) return "Today";
-  if (day === t - 1) return "Yesterday";
+/** Header for a local calendar day number (days since epoch). */
+export function dayLabel(day: number, withYear: boolean): { date: string; weekday: string } {
   const d = new Date(day * 86400000);
-  return d.getUTCFullYear() === new Date().getFullYear() ? dayFmtThisYear.format(d) : dayFmtOther.format(d);
+  const t = today();
+  const date = day === t ? "Today" : day === t - 1 ? "Yesterday" : (withYear ? dayYearFmt : dayFmt).format(d);
+  return { date, weekday: weekdayFmt.format(d) };
 }
 
-const monthYearFmt = new Intl.DateTimeFormat(undefined, { month: "short", year: "numeric" });
+const monthYearFmt = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
 export const monthYear = (ts: number) => monthYearFmt.format(new Date(ts * 1000));
 
-const longDate = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+const longDate = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 export const fmtLongDate = (ts: number) => longDate.format(new Date(ts * 1000));
 export const fmtTime = (ts: number) => timeFmt.format(new Date(ts * 1000));
@@ -69,7 +69,7 @@ export function fmtAgo(ts: number | null): string {
   if (d < 86400) return `${Math.floor(d / 3600)} h ago`;
   if (d < 2 * 86400) return "yesterday";
   if (d < 7 * 86400) return `${Math.floor(d / 86400)} days ago`;
-  return `on ${fmtLongDate(ts)}`;
+  return `on ${rangeFmt.format(new Date(ts * 1000))}`;
 }
 
 /**

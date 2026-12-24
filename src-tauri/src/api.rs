@@ -41,7 +41,7 @@ pub fn dispatch(state: &Arc<AppState>, name: &str, args: Value) -> Result<Out, S
         }
         "rescan" => j(json!(scan::start(state))),
         "cancel_scan" => {
-            state.scan_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            scan::cancel(state);
             j(json!(true))
         }
         "timeline" => {
@@ -199,25 +199,24 @@ fn revealable(state: &AppState, p: &Path) -> Result<bool, String> {
 /// app. Editors like Preview save changes in place; this way they can only
 /// ever change the copy.
 pub(crate) fn open_copy(state: &AppState, id: i64) -> Result<PathBuf, String> {
-    let (path, name): (String, String) = state
-        .db
-        .read(|c| c.query_row("SELECT path, name FROM items WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))))?;
+    let (path, name, fp): (String, String, i64) = state.db.read(|c| {
+        c.query_row("SELECT path, name, fp FROM items WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    })?;
     let src = PathBuf::from(path);
     let size = std::fs::metadata(&src)
         .map_err(|_| "The drive with this file isn't connected.".to_string())?
         .len();
     let dir = state.open_copies_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let out = dir.join(format!("{id}-{name}"));
+    // Named by content, so it can never be confused with another photo's copy.
+    let out = dir.join(format!("{:08x}-{name}", fp as u32));
     if std::fs::metadata(&out).map(|m| m.len() == size).unwrap_or(false) {
         return Ok(out);
     }
-    let tmp = dir.join(format!(".{id}.partial"));
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let tmp = export::scratch(&dir).map_err(|e| e.to_string())?;
     let copied = {
         let _drive = DRIVE.acquire(Prio::Interactive);
-        export::copy_verified(&src, 0, &tmp)
+        export::copy_verified(&src, 0, &tmp, &|| false)
     };
     if let Err(e) = copied {
         let _ = std::fs::remove_file(&tmp);
@@ -231,15 +230,21 @@ pub(crate) fn open_copy(state: &AppState, id: i64) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// The app's own data and the originals must never share a folder.
+pub fn check_apart(data_dir: &Path, library: &Path) -> Result<(), String> {
+    if diskio::inside(data_dir, library) || diskio::inside(library, data_dir) {
+        return Err("That folder contains Takeout Viewer's own data. Choose the folder with your Takeout export instead.".into());
+    }
+    Ok(())
+}
+
 pub fn add_source(state: &Arc<AppState>, path: &str) -> Result<(), String> {
     let p = PathBuf::from(path);
     if !p.is_dir() {
         return Err(format!("{path} is not a folder"));
     }
     let p = p.canonicalize().unwrap_or(p);
-    if diskio::inside(&state.data_dir, &p) || diskio::inside(&p, &state.data_dir) {
-        return Err("That folder contains Takeout Viewer's own data. Choose the folder with your Takeout export instead.".into());
-    }
+    check_apart(&state.data_dir, &p)?;
     let ps = p.to_string_lossy().to_string();
     // Refuse nested sources: they would index the same files twice.
     let existing: Vec<String> = state.db.read(|c| {
@@ -274,7 +279,9 @@ pub fn add_source(state: &Arc<AppState>, path: &str) -> Result<(), String> {
         tx.commit()
     })?;
     state.apply_drive_mode();
-    scan::start(state);
+    if !scan::interrupt(state) {
+        scan::start(state);
+    }
     Ok(())
 }
 
@@ -285,6 +292,7 @@ fn remove_source(state: &Arc<AppState>, id: i64) -> Result<(), String> {
         tx.execute("DELETE FROM sources WHERE id=?1", [id])?;
         tx.commit()
     })?;
+    scan::interrupt(state);
     state.apply_drive_mode();
     scan::relink(state)?;
     state.changed();
@@ -454,11 +462,12 @@ fn timeline(state: &AppState, f: &Filter) -> Result<Vec<u8>, String> {
     for r in &rows {
         out.push(r.flags);
     }
-    state
-        .timeline_cache
-        .lock()
-        .unwrap()
-        .insert(cache_key, (gen, Arc::new(out.clone())));
+    let mut cache = state.timeline_cache.lock().unwrap();
+    // Every search term is its own entry, at a few MB each for big libraries.
+    if cache.len() >= 16 {
+        cache.clear();
+    }
+    cache.insert(cache_key, (gen, Arc::new(out.clone())));
     Ok(out)
 }
 

@@ -50,13 +50,18 @@ async fn api_bin(
     .map_err(|e| e.to_string())?
 }
 
-fn default_data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/com.yesabhishek.takeoutviewer")
+/// The folder the app itself uses. `None` rather than a guess when the system
+/// doesn't say: a relative path could end up inside someone's Takeout folder.
+fn default_data_dir() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(target_os = "macos") {
+        var("HOME")?.join("Library/Application Support")
+    } else if cfg!(target_os = "windows") {
+        var("APPDATA")?
     } else {
-        home.join(".local/share/com.yesabhishek.takeoutviewer")
-    }
+        var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))?
+    };
+    Some(base.join("com.yesabhishek.takeoutviewer"))
 }
 
 /// Headless modes, handy for very large libraries and for development:
@@ -68,7 +73,21 @@ fn cli(args: &[String]) -> Option<i32> {
         return None;
     }
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let data = flag("--data").map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let source = if cmd == "index" {
+        args.get(2).filter(|a| !a.starts_with("--")).cloned()
+    } else {
+        flag("--source")
+    }
+    .map(|s| PathBuf::from(&s).canonicalize().unwrap_or(PathBuf::from(s)));
+    let Some(data) = flag("--data").map(PathBuf::from).or_else(default_data_dir) else {
+        eprintln!("error: no home folder found; choose one with --data");
+        return Some(1);
+    };
+    // Checked before anything is created on disk.
+    if let Some(Err(e)) = source.as_ref().map(|src| api::check_apart(&data, src)) {
+        eprintln!("error: {e}");
+        return Some(1);
+    }
     let state = match AppState::open(&data) {
         Ok(s) => s,
         Err(e) => {
@@ -85,13 +104,7 @@ fn cli(args: &[String]) -> Option<i32> {
             }
         }
     }));
-    let source = if cmd == "index" {
-        args.get(2).filter(|a| !a.starts_with("--")).cloned()
-    } else {
-        flag("--source")
-    };
-    if let Some(src) = source {
-        let p = PathBuf::from(&src).canonicalize().unwrap_or(PathBuf::from(&src));
+    if let Some(p) = source {
         let _ = state.db.write(|c| {
             c.execute(
                 "INSERT INTO sources(path, added_at) VALUES(?1, ?2) ON CONFLICT(path) DO NOTHING",
@@ -220,6 +233,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![api, api_bin])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while starting the app")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    state.shut_down();
+                }
+            }
+        });
 }

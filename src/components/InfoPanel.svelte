@@ -1,18 +1,5 @@
 <script lang="ts">
-  import {
-    mdiClose,
-    mdiCalendarBlankOutline,
-    mdiImageOutline,
-    mdiVideoOutline,
-    mdiCameraOutline,
-    mdiMapMarkerOutline,
-    mdiFolderOutline,
-    mdiAccountOutline,
-    mdiImageAlbum,
-    mdiMotionPlayOutline,
-    mdiContentCopy,
-    mdiPencilOutline,
-  } from "@mdi/js";
+  import { X, Copy } from "lucide";
   import Icon from "./Icon.svelte";
   import { navigate } from "../lib/state.svelte";
   import { call, isTauri, isMac, openUrl, type ItemDetails } from "../lib/api";
@@ -27,7 +14,7 @@
   const d = $derived(details);
   const mp = $derived(d && d.kind === 0 && d.width ? ((d.width * d.height) / 1e6).toFixed(1) : null);
   const dateSource = $derived(
-    d?.dateSource === "takeout" ? "Date from Google Takeout" : d?.dateSource === "exif" ? "Date from photo metadata" : "Date from file (no metadata found)",
+    d?.dateSource === "takeout" ? "From Google Takeout" : d?.dateSource === "exif" ? "From the photo itself" : "From the file, no other date found",
   );
 
   function go(v: Parameters<typeof navigate>[0]) {
@@ -36,195 +23,136 @@
   }
 </script>
 
-<aside class="info">
+<aside class="info" aria-label="Details">
   <div class="ihead">
-    <button class="icon-btn" title="Close" onclick={onclose}><Icon path={mdiClose} /></button>
-    <span>Info</span>
+    <span class="h2">Details</span>
+    <button class="icon-btn" title="Close (i)" aria-label="Close details" onclick={onclose}><Icon icon={X} /></button>
   </div>
   {#if d}
     <div class="body">
-      {#if d.description}
-        <p class="desc"><Icon path={mdiPencilOutline} size={18} /> {d.description}</p>
-      {/if}
+      {#if d.description}<p class="desc">{d.description}</p>{/if}
+      <dl>
+        <dt>Taken</dt>
+        <dd>
+          {fmtLongDate(d.taken)}, {fmtTime(d.taken)}
+          <small>{dateSource}</small>
+        </dd>
 
-      <div class="sec">Details</div>
-      <div class="row">
-        <Icon path={mdiCalendarBlankOutline} />
-        <div>
-          <div class="p">{fmtLongDate(d.taken)}</div>
-          <div class="s">{fmtTime(d.taken)} · {dateSource}</div>
-        </div>
-      </div>
-      <div class="row">
-        <Icon path={d.kind === 1 ? mdiVideoOutline : mdiImageOutline} />
-        <div class="min">
-          <div class="p name" title={d.name}>{d.name}</div>
-          <div class="s">
-            {#if d.kind === 1 && d.durationMs}{fmtDuration(d.durationMs / 1000)} ·
-            {/if}{#if mp}{mp}MP ·
-            {/if}{#if d.width}{d.width} × {d.height} ·
-            {/if}{fmtBytes(d.size)}
-          </div>
-        </div>
-      </div>
-      {#if d.live}
-        <div class="row">
-          <Icon path={mdiMotionPlayOutline} />
-          <div class="p">Live / motion photo</div>
-        </div>
-      {/if}
-      {#if d.camera}
-        <div class="row">
-          <Icon path={mdiCameraOutline} />
-          <div class="p">{d.camera}</div>
-        </div>
-      {/if}
-      {#if d.lat !== null && d.lon !== null}
-        <div class="row">
-          <Icon path={mdiMapMarkerOutline} />
-          <div>
-            <div class="p">{d.lat.toFixed(5)}, {d.lon.toFixed(5)}</div>
+        <dt>File</dt>
+        <dd>
+          <span class="wrapany">{d.name}</span>
+          <small>
+            {fmtBytes(d.size)}{#if d.width}, {d.width} × {d.height}{/if}{#if mp}, {mp} MP{/if}{#if d.kind === 1 && d.durationMs}, {fmtDuration(d.durationMs / 1000)}{/if}
+          </small>
+          {#if d.live}<small>Includes a short clip (Live or motion photo)</small>{/if}
+        </dd>
+
+        {#if d.camera}
+          <dt>Camera</dt>
+          <dd>{d.camera}</dd>
+        {/if}
+
+        {#if d.lat !== null && d.lon !== null}
+          <dt>Place</dt>
+          <dd>
+            {d.lat.toFixed(5)}, {d.lon.toFixed(5)}
             <button class="link" onclick={() => openUrl(`https://maps.apple.com/?ll=${d.lat},${d.lon}&q=Photo`)}>Open in Maps</button>
-          </div>
-        </div>
-      {/if}
+          </dd>
+        {/if}
 
-      {#if d.people.length}
-        <div class="sec">People</div>
-        <div class="chips">
-          {#each d.people as p (p.id)}
-            <button class="chip" onclick={() => go({ kind: "person", id: p.id, name: p.name })}>
-              <Icon path={mdiAccountOutline} size={18} />{p.name}
-            </button>
-          {/each}
-        </div>
-      {/if}
+        {#if d.people.length}
+          <dt>People</dt>
+          <dd class="names">
+            {#each d.people as p (p.id)}
+              <button class="link" onclick={() => go({ kind: "person", id: p.id, name: p.name })}>{p.name}</button>
+            {/each}
+          </dd>
+        {/if}
 
-      {#if d.albums.length}
-        <div class="sec">Albums</div>
-        <div class="chips">
-          {#each d.albums as a (a.id)}
-            <button class="chip" onclick={() => go({ kind: "album", id: a.id, title: a.title })}>
-              <Icon path={mdiImageAlbum} size={18} />{a.title}
-            </button>
-          {/each}
-        </div>
-      {/if}
+        {#if d.albums.length}
+          <dt>Albums</dt>
+          <dd class="names">
+            {#each d.albums as a (a.id)}
+              <button class="link" onclick={() => go({ kind: "album", id: a.id, title: a.title })}>{a.title}</button>
+            {/each}
+          </dd>
+        {/if}
 
-      <div class="sec">On disk</div>
-      <div class="row">
-        <Icon path={mdiFolderOutline} />
-        <div class="min">
-          <div class="p">{d.folder || "Top folder"}</div>
-          <div class="s path" title={d.path}>{d.path}</div>
-          <div class="actions">
+        <dt>Original</dt>
+        <dd>
+          <span class="wrapany">{d.path}</span>
+          {#if d.duplicates > 0}
+            <small>Also in {d.duplicates} other {d.duplicates === 1 ? "folder" : "folders"} of your Takeout</small>
+          {/if}
+          <span class="names">
             {#if isTauri}
               <button class="link" onclick={() => call("reveal", { id: d.id })}>Show in {isMac ? "Finder" : "File Explorer"}</button>
             {/if}
-            <button class="link" onclick={() => navigator.clipboard?.writeText(d.path)}>
-              <Icon path={mdiContentCopy} size={14} /> Copy path
-            </button>
-          </div>
-          {#if d.duplicates > 0}
-            <div class="s">Also found in {d.duplicates} other {d.duplicates === 1 ? "folder" : "folders"} of your Takeout</div>
-          {/if}
-        </div>
-      </div>
+            <button class="link" onclick={() => navigator.clipboard?.writeText(d.path)}><Icon icon={Copy} size={13} /> Copy path</button>
+          </span>
+        </dd>
+      </dl>
     </div>
   {/if}
 </aside>
 
 <style>
   .info {
-    width: 360px;
+    width: 320px;
     flex: none;
-    background: var(--bg);
-    color: var(--text);
     display: flex;
     flex-direction: column;
-    animation: slide 0.18s ease;
-  }
-  @keyframes slide {
-    from {
-      transform: translateX(40px);
-      opacity: 0;
-    }
+    background: var(--bg);
+    color: var(--text);
   }
   .ihead {
-    height: 64px;
+    height: var(--bar-h);
+    flex: none;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 0 12px;
-    font-size: 20px;
+    justify-content: space-between;
+    padding: 0 12px 0 22px;
   }
   .body {
     overflow-y: auto;
-    padding: 0 24px 32px;
+    padding: 4px 22px 32px;
     -webkit-user-select: text;
     user-select: text;
   }
   .desc {
-    display: flex;
-    gap: 10px;
-    font-size: 15px;
-    margin: 4px 0 12px;
-    color: var(--text);
+    margin: 0 0 20px;
+    font-size: 16px;
+    line-height: 1.5;
   }
-  .sec {
-    font-size: 12px;
-    font-weight: 500;
+  dl {
+    margin: 0;
+  }
+  dt {
+    font-size: 12.5px;
     color: var(--text-3);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    margin: 20px 0 8px;
   }
-  .row {
-    display: flex;
-    gap: 20px;
-    padding: 10px 0;
-    color: var(--text-2);
+  dd {
+    margin: 1px 0 18px;
+    font-weight: 540;
   }
-  .min {
-    min-width: 0;
-  }
-  .p {
-    color: var(--text);
-    font-size: 14px;
-  }
-  .name,
-  .path {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .path {
-    max-width: 280px;
-  }
-  .s {
-    font-size: 12px;
+  small {
+    display: block;
+    margin-top: 1px;
+    font-size: 12.5px;
+    font-weight: 400;
     color: var(--text-3);
-    margin-top: 2px;
   }
-  .chips {
+  .wrapany {
+    overflow-wrap: anywhere;
+  }
+  dd > .link {
+    display: flex;
+    margin-top: 4px;
+  }
+  .names {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-  }
-  .chip:hover {
-    background: var(--surface-2);
-  }
-  .link {
-    color: var(--primary);
-    font-size: 13px;
-    font-weight: 500;
+    gap: 4px 14px;
     margin-top: 4px;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .actions {
-    display: flex;
-    gap: 16px;
   }
 </style>

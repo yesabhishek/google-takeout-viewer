@@ -32,7 +32,12 @@ pub fn serve(state: Arc<AppState>, port: u16) -> Result<(), String> {
                 .iter()
                 .find(|h| h.field.equiv("Origin"))
                 .map(|h| h.value.as_str().to_string());
-            let allowed = match &origin {
+            // A web page can point its own domain at 127.0.0.1 (DNS rebinding), and
+            // then sends no Origin; the Host header still gives it away.
+            let local_host = req.headers().iter().find(|h| h.field.equiv("Host")).is_some_and(|h| {
+                [format!("127.0.0.1:{port}"), format!("localhost:{port}")].iter().any(|l| h.value.as_str() == l)
+            });
+            let allowed = local_host && match &origin {
                 None => true,
                 Some(o) => DEV_ORIGINS.contains(&o.as_str()),
             };

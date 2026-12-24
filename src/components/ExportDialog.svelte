@@ -1,6 +1,4 @@
 <script lang="ts">
-  import { mdiTrayArrowDown } from "@mdi/js";
-  import Icon from "./Icon.svelte";
   import { app, toast } from "../lib/state.svelte";
   import { call, pickFolder, type ExportOptions } from "../lib/api";
   import { FLAG_VIDEO, FLAG_LIVE } from "../lib/timeline";
@@ -36,14 +34,14 @@
   let quality = $state<number>(saved("export.quality", 0.9));
   let maxPx = $state<number | null>(saved("export.maxPx", null));
   let includeVideos = $state<boolean>(saved("export.videos", true));
-  let includeMotion = $state<boolean>(saved("export.motion", false));
+  let includeMotion = $state<boolean>(saved("export.motion", true));
   let keepDates = $state<boolean>(saved("export.dates", true));
   let busy = $state(false);
 
   const lossy = $derived(["jpeg", "heic", "webp", "avif"].includes(format));
   const sizes: { label: string; px: number | null }[] = [
     { label: "Full size", px: null },
-    { label: "4K · 3840 px", px: 3840 },
+    { label: "3840 px (4K)", px: 3840 },
     { label: "2048 px", px: 2048 },
     { label: "1024 px", px: 1024 },
   ];
@@ -98,24 +96,23 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="scrim" onclick={close}>
   <div class="dialog" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="exp-title" onclick={(e) => e.stopPropagation()}>
-    <div class="icon"><Icon path={mdiTrayArrowDown} /></div>
     <h2 id="exp-title">Export {plural(ids.length, "item")}</h2>
     <p class="sub">
-      {plural(photos, "photo")}{#if videos} · {plural(videos, "video")}{/if}{#if live} · {plural(live, "live photo")}{/if}
+      {plural(photos, "photo")}{#if videos}, {plural(videos, "video")}{/if}{#if live}, {plural(live, "live photo")}{/if}
     </p>
 
     {#if photos > 0}
       <div class="label">Photo format</div>
       <div class="seg">
         {#each formats as f (f.id)}
-          <button class:on={format === f.id} onclick={() => (format = f.id)}>{f.label}</button>
+          <button class={{ on: format === f.id }} onclick={() => (format = f.id)}>{f.label}</button>
         {/each}
       </div>
       {#if format !== "original"}
         <div class="label">Size</div>
         <div class="seg">
           {#each sizes as s (s.label)}
-            <button class:on={maxPx === s.px} onclick={() => (maxPx = s.px)}>{s.label}</button>
+            <button class={{ on: maxPx === s.px }} onclick={() => (maxPx = s.px)}>{s.label}</button>
           {/each}
         </div>
         {#if lossy}
@@ -124,7 +121,7 @@
         {/if}
         <p class="hint">Full-size conversions keep EXIF, GPS and orientation.</p>
       {:else}
-        <p class="hint">Files are copied byte-for-byte, exactly as they are in your Takeout.</p>
+        <p class="hint">Exact copies of the files in your Takeout, checked after copying.</p>
       {/if}
     {/if}
 
@@ -138,125 +135,48 @@
       <label><input type="checkbox" bind:checked={keepDates} /> Set file dates to when the photo was taken</label>
     </div>
 
-    <div class="actions">
-      <button class="btn text" onclick={close}>Cancel</button>
-      <button class="btn filled" onclick={start} disabled={busy}>Choose folder & export</button>
+    <div class="dialog-actions">
+      <button class="btn plain" onclick={close}>Cancel</button>
+      <button class="btn solid" onclick={start} disabled={busy}>Choose folder and export</button>
     </div>
   </div>
 </div>
 
 <style>
-  .scrim {
-    position: fixed;
-    inset: 0;
-    background: var(--scrim);
-    z-index: 200;
-    display: grid;
-    place-items: center;
-    animation: fade 0.15s ease;
-  }
-  @keyframes fade {
-    from {
-      opacity: 0;
-    }
-  }
-  .dialog {
-    width: min(560px, calc(100vw - 48px));
-    background: var(--bg);
-    color: var(--text);
-    border-radius: 28px;
-    padding: 24px 24px 20px;
-    box-shadow: var(--shadow-lg);
-    animation: pop 0.18s ease;
-  }
-  @keyframes pop {
-    from {
-      transform: scale(0.96);
-      opacity: 0;
-    }
-  }
-  .icon {
-    color: var(--primary);
-    display: flex;
-    justify-content: center;
-  }
-  h2 {
-    text-align: center;
-    font-size: 22px;
-    font-weight: 400;
-    margin: 12px 0 2px;
-  }
   .sub {
-    text-align: center;
+    margin: 4px 0 20px;
     color: var(--text-3);
-    margin: 0 0 16px;
   }
   .label {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-2);
-    margin: 16px 0 8px;
     display: flex;
     justify-content: space-between;
+    margin: 18px 0 7px;
+    font-size: 13px;
+    font-weight: 600;
   }
   .val {
-    color: var(--text-3);
     font-weight: 400;
-  }
-  .seg {
-    display: flex;
-    flex-wrap: wrap;
-    border: 1px solid var(--outline);
-    border-radius: 20px;
-    overflow: hidden;
-  }
-  .seg button {
-    flex: 1;
-    height: 38px;
-    padding: 0 12px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text-2);
-    border-left: 1px solid var(--outline);
-    white-space: nowrap;
-  }
-  .seg button:first-child {
-    border-left: 0;
-  }
-  .seg button.on {
-    background: var(--primary-container);
-    color: var(--on-primary-container);
+    color: var(--text-3);
   }
   input[type="range"] {
     width: 100%;
-    accent-color: var(--primary);
   }
   .hint {
-    font-size: 12px;
-    color: var(--text-3);
     margin: 10px 0 0;
+    font-size: 13px;
+    color: var(--text-3);
   }
   .toggles {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    margin: 20px 0 8px;
+    gap: 11px;
+    margin: 22px 0 0;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
   }
   .toggles label {
     display: flex;
     align-items: center;
     gap: 10px;
-    font-size: 14px;
-  }
-  .toggles input {
-    width: 18px;
-    height: 18px;
-    accent-color: var(--primary);
-  }
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 20px;
   }
 </style>

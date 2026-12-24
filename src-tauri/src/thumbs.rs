@@ -4,10 +4,12 @@
 //! by content fingerprint. Originals are only ever read, through `DRIVE`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::io::Read;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::db::Db;
@@ -93,6 +95,16 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     cands.into_iter().find(|p| p.is_file())
 }
 
+impl Inner {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.q.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn failures(&self) -> MutexGuard<'_, HashSet<i64>> {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl ThumbService {
     pub fn new(db: Arc<Db>, dir: PathBuf) -> ThumbService {
         let workers = std::thread::available_parallelism()
@@ -135,15 +147,15 @@ impl ThumbService {
         let Some(item) = lookup(&inner.db, id) else {
             return reply(ThumbResult::Failed);
         };
-        if let Ok(bytes) = std::fs::read(cache_path(&inner.dir, item.fp)) {
+        if let Some(bytes) = read_cached(&cache_path(&inner.dir, item.fp)) {
             return reply(ThumbResult::Ok(Arc::new(bytes)));
         }
-        if inner.failed.lock().unwrap().contains(&id) {
+        if inner.failures().contains(&id) {
             return reply(ThumbResult::Failed);
         }
         let mut dropped: Vec<Reply> = Vec::new();
         {
-            let mut q = inner.q.lock().unwrap();
+            let mut q = inner.queue();
             if let Some(w) = q.waiters.get_mut(&id) {
                 w.push(reply);
                 return;
@@ -167,10 +179,10 @@ impl ThumbService {
     pub fn enqueue_background(&self, items: Vec<(i64, i64)>) {
         let missing: Vec<i64> = items
             .into_iter()
-            .filter(|(_, fp)| !cache_path(&self.inner.dir, *fp).exists())
+            .filter(|(_, fp)| !std::fs::metadata(cache_path(&self.inner.dir, *fp)).is_ok_and(|m| m.len() > 0))
             .map(|(id, _)| id)
             .collect();
-        let mut q = self.inner.q.lock().unwrap();
+        let mut q = self.inner.queue();
         q.bg = missing.into_iter().collect();
         self.inner.bg_total.store(q.bg.len(), Ordering::Relaxed);
         self.inner.bg_done.store(0, Ordering::Relaxed);
@@ -219,7 +231,7 @@ impl ThumbService {
     }
 
     pub fn clear_failures(&self) {
-        self.inner.failed.lock().unwrap().clear();
+        self.inner.failures().clear();
     }
 }
 
@@ -228,11 +240,18 @@ pub fn cache_path(dir: &Path, fp: i64) -> PathBuf {
     dir.join(&hex[..2]).join(format!("{hex}.jpg"))
 }
 
+/// A cached thumbnail, if it is a complete JPEG. Power loss can leave an empty
+/// or cut-off file behind; that counts as missing, so it is made again.
+fn read_cached(path: &Path) -> Option<Vec<u8>> {
+    let b = std::fs::read(path).ok()?;
+    (b.starts_with(&[0xFF, 0xD8]) && b.ends_with(&[0xFF, 0xD9])).then_some(b)
+}
+
 fn worker(inner: Arc<Inner>) {
     loop {
         let (id, background) = {
-            let mut q = inner.q.lock().unwrap();
-            loop {
+            let mut q = inner.queue();
+            let (id, background) = loop {
                 if let Some(id) = q.urgent.pop() {
                     if q.inflight.contains(&id) {
                         continue; // the running job will answer its waiters
@@ -248,13 +267,20 @@ fn worker(inner: Arc<Inner>) {
                         break (id, true);
                     }
                 }
-                q = inner.cv.wait(q).unwrap();
-            }
+                q = inner.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            };
+            // Under the same lock, so no other worker can pick this one too.
+            q.inflight.insert(id);
+            (id, background)
         };
-        inner.q.lock().unwrap().inflight.insert(id);
-        let result = generate(&inner, id, if background { Prio::Background } else { Prio::Interactive });
+        let prio = if background { Prio::Background } else { Prio::Interactive };
+        // A damaged file that crashes a decoder must not take the worker with it.
+        let result = catch_unwind(AssertUnwindSafe(|| generate(&inner, id, prio))).unwrap_or_else(|_| {
+            inner.failures().insert(id);
+            ThumbResult::Failed
+        });
         let waiters = {
-            let mut q = inner.q.lock().unwrap();
+            let mut q = inner.queue();
             q.inflight.remove(&id);
             q.waiters.remove(&id).unwrap_or_default()
         };
@@ -272,7 +298,7 @@ fn generate(inner: &Inner, id: i64, prio: Prio) -> ThumbResult {
         return ThumbResult::Failed;
     };
     let out = cache_path(&inner.dir, item.fp);
-    if let Ok(bytes) = std::fs::read(&out) {
+    if let Some(bytes) = read_cached(&out) {
         return ThumbResult::Ok(Arc::new(bytes));
     }
     // Keep the short edge sharp for panoramas.
@@ -294,19 +320,34 @@ fn generate(inner: &Inner, id: i64, prio: Prio) -> ThumbResult {
                 let _ = std::fs::create_dir_all(parent);
             }
             let tmp = out.with_extension(format!("tmp{id}"));
-            if std::fs::write(&tmp, &b).is_ok() {
-                let _ = std::fs::rename(&tmp, &out);
+            if std::fs::write(&tmp, &b).and_then(|_| std::fs::rename(&tmp, &out)).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                // This computer's disk is full. Reading the rest of the library
+                // for thumbnails that can't be kept would only wear the drive.
+                if prio == Prio::Background {
+                    let mut q = inner.queue();
+                    q.bg.clear();
+                    inner.bg_total.store(0, Ordering::Relaxed);
+                    inner.bg_done.store(0, Ordering::Relaxed);
+                }
             }
             ThumbResult::Ok(Arc::new(b))
         }
         _ => {
-            // A disconnected drive is not a broken file: allow a retry later.
-            if item.path.exists() {
-                inner.failed.lock().unwrap().insert(id);
+            // Only a file that reads fine but won't decode is given up on. A
+            // disconnected or struggling drive is tried again later.
+            if readable(&item.path) {
+                inner.failures().insert(id);
+            } else if item.path.exists() {
+                DRIVE.report(false);
             }
             ThumbResult::Failed
         }
     }
+}
+
+fn readable(path: &Path) -> bool {
+    std::fs::File::open(path).and_then(|mut f| f.read(&mut [0u8; 4096])).is_ok()
 }
 
 pub fn image_thumb(path: &Path, max_px: u32) -> Option<Vec<u8>> {
@@ -340,7 +381,7 @@ fn video_thumb(path: &Path, max_px: u32, ffmpeg: Option<&Path>) -> Option<Vec<u8
         );
         // ffmpeg only reads the original and writes the frame to a pipe.
         let mut cmd = Command::new(ffmpeg);
-        cmd.args(["-v", "error", "-nostdin", "-ss", ss, "-i"])
+        cmd.args(["-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-ss", ss, "-i"])
             .arg(path)
             .args(["-frames:v", "1", "-vf", &scale, "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4", "-"]);
         match diskio::run_captured(cmd, Duration::from_secs(60)) {
@@ -388,5 +429,20 @@ pub mod portable {
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
         DynamicImage::ImageRgb8(img.to_rgb8()).write_with_encoder(enc).ok()?;
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_cache_files_count_as_missing() {
+        let p = std::env::temp_dir().join(format!("tv-cached-{}.jpg", std::process::id()));
+        for (bytes, ok) in [(&[][..], false), (&[0xFF, 0xD8, 1, 2], false), (&[0xFF, 0xD8, 1, 0xFF, 0xD9], true)] {
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(read_cached(&p).is_some(), ok);
+        }
+        let _ = std::fs::remove_file(&p);
     }
 }
